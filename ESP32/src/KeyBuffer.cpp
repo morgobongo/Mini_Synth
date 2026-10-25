@@ -19,6 +19,7 @@ byte colPins[COLS] = {PIN_MATRIX_COL_1, PIN_MATRIX_COL_2, PIN_MATRIX_COL_3, PIN_
 KeyBuffer::KeyBuffer() {
   for (int i = 0; i < 17; i++) {
     _physicalKeyState[i] = false;
+    _virtualKeyState[i] = false;
     _lastPhysicalKeyState[i] = false;
     _lastDebounceTime[i] = 0;
   }
@@ -44,7 +45,7 @@ bool KeyBuffer::isInBuffer(int c) {
 }
 
 bool KeyBuffer::removeFromBuffer(int c) {
-  int newStack[BUFFER_MAX - 1] = {};
+  int newStack[BUFFER_MAX] = {};
   int newI = 0;
 
   bool hasRemoval = false;
@@ -85,32 +86,74 @@ void KeyBuffer::scanMatrix() {
   lastScanTime = millis();
 
   const int DEBOUNCE_DELAY = 10;
+  bool raw[ROWS][COLS] = {false};
   
   for (int c = 0; c < COLS; c++) {
     pinMode(colPins[c], OUTPUT);
     digitalWrite(colPins[c], LOW);
     
-    delayMicroseconds(10); 
+    delayMicroseconds(5); 
 
     for (int r = 0; r < ROWS; r++) {
-      int keyIndex = key_indexes[r][c] - 1;
-      if (keyIndex >= 0 && keyIndex < 17) {
-        bool isPressed = (digitalRead(rowPins[r]) == LOW);
-        
-        if (isPressed != _lastPhysicalKeyState[keyIndex]) {
-          _lastDebounceTime[keyIndex] = millis();
-        }
-        
-        if ((millis() - _lastDebounceTime[keyIndex]) > DEBOUNCE_DELAY) {
-          if (isPressed != _physicalKeyState[keyIndex]) {
-            _physicalKeyState[keyIndex] = isPressed;
-          }
-        }
-        _lastPhysicalKeyState[keyIndex] = isPressed;
+      if (digitalRead(rowPins[r]) == LOW) {
+        raw[r][c] = true;
       }
     }
     
     pinMode(colPins[c], INPUT);
+  }
+
+  // Anti-Ghosting algorithm for matrix without diodes:
+  // When 3 corners of a rectangle are closed, the 4th corner is electrically shorted LOW (ghost).
+  // If a newly detected press forms the 4th corner of a rectangle with confirmed keys, suppress it!
+  for (int r = 0; r < ROWS; r++) {
+    for (int c = 0; c < COLS; c++) {
+      int keyIndex = key_indexes[r][c] - 1;
+      if (keyIndex < 0 || keyIndex >= 17) continue;
+
+      bool isPressed = raw[r][c];
+
+      // Ghost check: only evaluate if key is newly appearing (not already held down)
+      if (isPressed && !_physicalKeyState[keyIndex]) {
+        bool isGhost = false;
+        for (int r2 = 0; r2 < ROWS; r2++) {
+          if (r2 == r) continue;
+          for (int c2 = 0; c2 < COLS; c2++) {
+            if (c2 == c) continue;
+            // If all 3 other corners of this rectangle are detected LOW:
+            if (raw[r][c2] && raw[r2][c] && raw[r2][c2]) {
+              // Check how many of the other 3 corners were already confirmed held
+              int k1 = key_indexes[r][c2] - 1;
+              int k2 = key_indexes[r2][c] - 1;
+              int k3 = key_indexes[r2][c2] - 1;
+              int confirmed = 0;
+              if (k1 >= 0 && k1 < 17 && _physicalKeyState[k1]) confirmed++;
+              if (k2 >= 0 && k2 < 17 && _physicalKeyState[k2]) confirmed++;
+              if (k3 >= 0 && k3 < 17 && _physicalKeyState[k3]) confirmed++;
+              if (confirmed >= 2) {
+                isGhost = true;
+                break;
+              }
+            }
+          }
+          if (isGhost) break;
+        }
+        if (isGhost) {
+          isPressed = false; // Suppress phantom ghost key!
+        }
+      }
+
+      if (isPressed != _lastPhysicalKeyState[keyIndex]) {
+        _lastDebounceTime[keyIndex] = millis();
+      }
+      
+      if ((millis() - _lastDebounceTime[keyIndex]) > DEBOUNCE_DELAY) {
+        if (isPressed != _physicalKeyState[keyIndex]) {
+          _physicalKeyState[keyIndex] = isPressed;
+        }
+      }
+      _lastPhysicalKeyState[keyIndex] = isPressed;
+    }
   }
 }
 
@@ -119,7 +162,8 @@ void KeyBuffer::populate() {
   
   bool isActive = false;
   for (int i = 0; i < 17; i++) {
-    if (_physicalKeyState[i]) {
+    bool keyActive = _physicalKeyState[i] || _virtualKeyState[i];
+    if (keyActive) {
       if (!isInBuffer(i)) {
         _buffer.unshift(i);
       }
@@ -175,4 +219,17 @@ bool KeyBuffer::isPhysicallyPressed(int index) {
     return _physicalKeyState[index];
   }
   return false;
+}
+
+bool KeyBuffer::isKeyPressed(int index) {
+  if (index >= 0 && index < 17) {
+    return _physicalKeyState[index] || _virtualKeyState[index];
+  }
+  return false;
+}
+
+void KeyBuffer::setVirtualKey(int index, bool pressed) {
+  if (index >= 0 && index < 17) {
+    _virtualKeyState[index] = pressed;
+  }
 }

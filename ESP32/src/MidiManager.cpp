@@ -1,6 +1,7 @@
 #include "MidiManager.h"
 #include <BLEMidi.h>
 #include <Arduino.h>
+#include "SerialProtocol.h"
 
 bool MidiManager::_midiMode = false;
 int MidiManager::_playingMidiNote[17] = {-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1};
@@ -51,6 +52,7 @@ void MidiManager::processKeys(bool isKeyActive[17], int octave) {
     for (int i = 0; i < 17; i++) {
         if (isKeyActive[i] && !_wasKeyActive[i]) {
             int note = 60 + i + (octave - 2) * 12;
+            SerialProtocol::notifyNoteOn(i, note);
             if (_midiMode) {
                 BLEMidiServer.noteOn(0, note, 127);
                 messagesSent++;
@@ -59,8 +61,10 @@ void MidiManager::processKeys(bool isKeyActive[17], int octave) {
             _wasKeyActive[i] = true;
             if (messagesSent >= 1) break;
         } else if (!isKeyActive[i] && _wasKeyActive[i]) {
-            if (_midiMode && _playingMidiNote[i] != -1) {
-                BLEMidiServer.noteOff(0, _playingMidiNote[i], 0);
+            int note = _playingMidiNote[i];
+            SerialProtocol::notifyNoteOff(i, note);
+            if (_midiMode && note != -1) {
+                BLEMidiServer.noteOff(0, note, 0);
                 messagesSent++;
             }
             _playingMidiNote[i] = -1;

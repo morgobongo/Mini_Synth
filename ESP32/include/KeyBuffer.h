@@ -6,7 +6,7 @@
 
 #include "Arduino.h"
 
-#define BUFFER_MAX 4
+#define BUFFER_MAX 17
 
 class KeyBuffer {
   public:
@@ -16,6 +16,8 @@ class KeyBuffer {
     int getSize();
     char getAt(int index);
     bool isPhysicallyPressed(int index);
+    bool isKeyPressed(int index);
+    void setVirtualKey(int index, bool pressed);
     void print();
     void printBuffer();
     void populate();
@@ -25,6 +27,7 @@ class KeyBuffer {
     bool removeFromBuffer(int c);
     void scanMatrix();
     bool _physicalKeyState[17];
+    bool _virtualKeyState[17];
     bool _lastPhysicalKeyState[17];
     unsigned long _lastDebounceTime[17];
 };
