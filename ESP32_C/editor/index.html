@@ -1,0 +1,420 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Synth ESP32 — Éditeur de Presets</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Barre supérieure : connexion USB et sauvegardes -->
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-dot" id="statusDot"></div>
+        <div>
+          <h1>SYNTH ESP32</h1>
+          <span class="status-text" id="statusText">Mode navigateur (Audio PC actif)</span>
+        </div>
+      </div>
+
+      <div class="topbar-actions">
+        <button id="btnConnect" class="btn btn-primary">Connecter USB</button>
+        <button id="btnSaveSlot" class="btn btn-secondary" disabled title="Sauvegarder le preset actif dans la flash NVS de l'ESP32">
+          Sauver preset (Flash)
+        </button>
+        <button id="btnSaveAll" class="btn btn-secondary" disabled title="Sauvegarder les 8 presets dans la flash NVS">
+          Tout sauver (NVS)
+        </button>
+        <div class="divider"></div>
+        <button id="btnCopyCode" class="btn btn-ghost" title="Copier le tableau C FACTORY_PRESETS dans le presse-papiers">
+          Copier code C
+        </button>
+      </div>
+    </header>
+
+    <!-- Bandeau d'avertissement si Web Serial indisponible -->
+    <div id="browserWarning" class="warning-banner hidden">
+      Web Serial API indisponible dans ce navigateur. Ouvre cette page dans <strong>Chrome</strong> ou <strong>Edge</strong> pour te connecter en USB à l'ESP32.
+    </div>
+
+    <!-- Barre de sélection et gestion des banques de 8 presets -->
+    <section class="card bank-bar" aria-label="Sélecteur de banque de sons">
+      <div class="bank-bar-left">
+        <span class="bank-label">BANQUE</span>
+        <select id="bankSelect" class="bank-select" aria-label="Choisir une banque de sons"></select>
+        <span id="bankStatusPill" class="bank-pill pill-ok">Active dans src/presets.c</span>
+      </div>
+      <div class="bank-bar-actions">
+        <button id="btnNewBank" class="btn btn-secondary btn-sm" title="Créer une nouvelle banque de 8 presets initialisés avec le son #1 de Factory Default">
+          + Nouvelle banque
+        </button>
+        <button id="btnRenameBank" class="btn btn-ghost btn-sm" title="Renommer cette banque">
+          Renommer
+        </button>
+        <button id="btnDeleteBank" class="btn btn-danger-ghost btn-sm" title="Supprimer cette banque personnalisée">
+          Supprimer banque
+        </button>
+        <button id="btnCompileBank" class="btn btn-accent btn-sm" title="Sauvegarder cette banque et l'écrire dans src/presets.c pour la compilation ESP32">
+          Sauver &amp; activer dans presets.c
+        </button>
+      </div>
+    </section>
+
+    <!-- Barre des 8 presets -->
+    <section class="preset-bank" id="presetBank" aria-label="Banque de presets"></section>
+
+    <!-- En-tête du preset actif -->
+    <section class="preset-header card">
+      <div class="preset-title-group">
+        <span class="slot-badge" id="activeSlotBadge">P0</span>
+        <div class="field-inline">
+          <label for="presetName">Nom</label>
+          <input type="text" id="presetName" maxlength="23" autocomplete="off" spellcheck="false">
+        </div>
+        <div class="field-inline">
+          <label>Mode</label>
+          <div class="segmented" id="voiceModeGroup">
+            <button type="button" data-value="1">Mono (1)</button>
+            <button type="button" data-value="4">Poly (4)</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="preset-header-actions">
+        <button id="btnCopyPreset" class="btn btn-secondary btn-sm" title="Copier ce preset pour le coller dans un autre slot ou une autre banque">
+          Copier preset
+        </button>
+        <button id="btnPastePreset" class="btn btn-secondary btn-sm" disabled title="Coller le preset copié dans ce slot">
+          Coller preset
+        </button>
+        <button id="btnResetSlot" class="btn btn-ghost btn-sm" title="Réinitialiser ce preset aux valeurs d'usine">
+          Reset preset
+        </button>
+        <button id="btnResetAll" class="btn btn-danger-ghost btn-sm" title="Réinitialiser les 8 presets aux valeurs d'usine">
+          Reset tout
+        </button>
+      </div>
+    </section>
+
+    <!-- Grille principale des paramètres de synthèse -->
+    <main class="controls-grid">
+      <!-- Oscillateur 1 -->
+      <section class="card module-card">
+        <div class="card-header">
+          <h2>Oscillateur 1</h2>
+          <span class="module-tag">OSC 1</span>
+        </div>
+
+        <div class="param-block">
+          <label>Forme d'onde</label>
+          <div class="segmented wave-group" id="osc1WaveGroup">
+            <button type="button" data-value="0">Carrée</button>
+            <button type="button" data-value="1">Scie</button>
+            <button type="button" data-value="2">Sinus</button>
+            <button type="button" data-value="3">Triangle</button>
+          </div>
+        </div>
+
+        <div class="slider-row">
+          <div class="slider-label">
+            <label for="osc1Octave">Octave</label>
+            <span class="value-readout" id="val_osc1_octave">0</span>
+          </div>
+          <input type="range" id="osc1Octave" min="-2" max="2" step="1">
+        </div>
+
+        <div class="slider-row">
+          <div class="slider-label">
+            <label for="osc1Level">Niveau</label>
+            <span class="value-readout" id="val_osc1_level">100 %</span>
+          </div>
+          <input type="range" id="osc1Level" min="0" max="1" step="0.01">
+        </div>
+      </section>
+
+      <!-- Oscillateur 2 -->
+      <section class="card module-card">
+        <div class="card-header">
+          <h2>Oscillateur 2</h2>
+          <span class="module-tag">OSC 2</span>
+        </div>
+
+        <div class="param-block">
+          <label>Forme d'onde</label>
+          <div class="segmented wave-group" id="osc2WaveGroup">
+            <button type="button" data-value="0">Carrée</button>
+            <button type="button" data-value="1">Scie</button>
+            <button type="button" data-value="2">Sinus</button>
+            <button type="button" data-value="3">Triangle</button>
+          </div>
+        </div>
+
+        <div class="slider-row">
+          <div class="slider-label">
+            <label for="osc2Octave">Octave</label>
+            <span class="value-readout" id="val_osc2_octave">0</span>
+          </div>
+          <input type="range" id="osc2Octave" min="-2" max="2" step="1">
+        </div>
+
+        <div class="slider-row">
+          <div class="slider-label">
+            <label for="osc2Detune">Désaccordage (Detune)</label>
+            <span class="value-readout" id="val_osc2_detune_cents">0 cts</span>
+          </div>
+          <input type="range" id="osc2Detune" min="-50" max="50" step="0.5">
+        </div>
+
+        <div class="slider-row">
+          <div class="slider-label">
+            <label for="osc2Level">Niveau</label>
+            <span class="value-readout" id="val_osc2_level">0 %</span>
+          </div>
+          <input type="range" id="osc2Level" min="0" max="1" step="0.01">
+        </div>
+      </section>
+
+      <!-- Mixeur & Portamento -->
+      <section class="card module-card">
+        <div class="card-header">
+          <h2>Mixeur & Sortie</h2>
+          <span class="module-tag">MIX</span>
+        </div>
+
+        <div class="slider-row">
+          <div class="slider-label">
+            <label for="noiseLevel">Bruit blanc</label>
+            <span class="value-readout" id="val_noise_level">0 %</span>
+          </div>
+          <input type="range" id="noiseLevel" min="0" max="1" step="0.01">
+        </div>
+
+        <div class="slider-row">
+          <div class="slider-label">
+            <label for="ringModLevel">Modulation en anneau</label>
+            <span class="value-readout" id="val_ring_mod_level">0 %</span>
+          </div>
+          <input type="range" id="ringModLevel" min="0" max="1" step="0.01">
+        </div>
+
+        <div class="slider-row" id="glideRow">
+          <div class="slider-label">
+            <label for="glideMs">Portamento (Glide — Mono)</label>
+            <span class="value-readout" id="val_glide_ms">0 ms</span>
+          </div>
+          <input type="range" id="glideMs" min="0" max="500" step="1">
+        </div>
+
+        <div class="slider-row">
+          <div class="slider-label">
+            <label for="masterVolume">Volume général</label>
+            <span class="value-readout" id="val_master_volume">55 %</span>
+          </div>
+          <input type="range" id="masterVolume" min="0" max="1" step="0.01">
+        </div>
+      </section>
+
+      <!-- Enveloppe ADSR -->
+      <section class="card module-card">
+        <div class="card-header">
+          <h2>Enveloppe</h2>
+          <span class="module-tag">ADSR</span>
+        </div>
+
+        <div class="adsr-preview">
+          <svg id="adsrSvg" viewBox="0 0 320 76" preserveAspectRatio="none">
+            <line x1="0" y1="72" x2="320" y2="72" class="adsr-axis"></line>
+            <path id="adsrFill" class="adsr-fill" d=""></path>
+            <path id="adsrLine" class="adsr-line" d=""></path>
+          </svg>
+        </div>
+
+        <div class="slider-row">
+          <div class="slider-label">
+            <label for="attackMs">Attack</label>
+            <span class="value-readout" id="val_attack_ms">2 ms</span>
+          </div>
+          <input type="range" id="attackMs" min="0" max="1000" step="1">
+        </div>
+
+        <div class="slider-row">
+          <div class="slider-label">
+            <label for="decayMs">Decay</label>
+            <span class="value-readout" id="val_decay_ms">2 ms</span>
+          </div>
+          <input type="range" id="decayMs" min="0" max="1000" step="1">
+        </div>
+
+        <div class="slider-row">
+          <div class="slider-label">
+            <label for="sustainLevel">Sustain</label>
+            <span class="value-readout" id="val_sustain_level">100 %</span>
+          </div>
+          <input type="range" id="sustainLevel" min="0" max="1" step="0.01">
+        </div>
+
+        <div class="slider-row">
+          <div class="slider-label">
+            <label for="releaseMs">Release</label>
+            <span class="value-readout" id="val_release_ms">5 ms</span>
+          </div>
+          <input type="range" id="releaseMs" min="0" max="1000" step="1">
+        </div>
+      </section>
+
+      <!-- Filtre SVF multimode -->
+      <section class="card module-card" id="filterCard">
+        <div class="card-header">
+          <h2>Filtre multimode</h2>
+          <label class="toggle">
+            <input type="checkbox" id="filterEnabled">
+            <span class="toggle-track"></span>
+            <span class="toggle-label">Actif</span>
+          </label>
+        </div>
+
+        <div class="filter-controls" id="filterControls">
+          <div class="param-block">
+            <label>Type de filtre</label>
+            <div class="segmented" id="filterTypeGroup">
+              <button type="button" data-value="0">LP</button>
+              <button type="button" data-value="1">BP</button>
+              <button type="button" data-value="2">HP</button>
+              <button type="button" data-value="3">Acid</button>
+            </div>
+          </div>
+
+          <div class="slider-row">
+            <div class="slider-label">
+              <label for="filterCutoff">Coupure (Cutoff)</label>
+              <span class="value-readout" id="val_filter_cutoff_hz">10000 Hz</span>
+            </div>
+            <input type="range" id="filterCutoff" min="0" max="1000" step="1">
+          </div>
+
+          <div class="slider-row">
+            <div class="slider-label">
+              <label for="filterResonance">Résonance</label>
+              <span class="value-readout" id="val_filter_resonance">0 %</span>
+            </div>
+            <input type="range" id="filterResonance" min="0" max="1" step="0.01">
+          </div>
+
+          <div class="slider-row">
+            <div class="slider-label">
+              <label for="filterContour">Contour d'enveloppe</label>
+              <span class="value-readout" id="val_filter_contour">0 %</span>
+            </div>
+            <input type="range" id="filterContour" min="0" max="1" step="0.01">
+          </div>
+        </div>
+      </section>
+
+      <!-- Modulation LFO -->
+      <section class="card module-card">
+        <div class="card-header">
+          <h2>Modulation</h2>
+          <span class="module-tag">LFO</span>
+        </div>
+
+        <div class="param-block">
+          <label>Mode de modulation</label>
+          <div class="segmented" id="modTypeGroup">
+            <button type="button" data-value="0">Aucun</button>
+            <button type="button" data-value="1">Vibrato</button>
+            <button type="button" data-value="2">Chorus</button>
+            <button type="button" data-value="3">Trémolo</button>
+          </div>
+        </div>
+
+        <div id="vibGroup">
+          <div class="slider-row">
+            <div class="slider-label">
+              <label for="vibRate">Vitesse Vibrato / Chorus</label>
+              <span class="value-readout" id="val_vib_rate_hz">3.0 Hz</span>
+            </div>
+            <input type="range" id="vibRate" min="0" max="20" step="0.1">
+          </div>
+
+          <div class="slider-row">
+            <div class="slider-label">
+              <label for="vibDepth">Profondeur Vibrato / Chorus</label>
+              <span class="value-readout" id="val_vib_depth_semitones">0.00 st</span>
+            </div>
+            <input type="range" id="vibDepth" min="0" max="2" step="0.01">
+          </div>
+        </div>
+
+        <div id="tremGroup">
+          <div class="slider-row">
+            <div class="slider-label">
+              <label for="tremRate">Vitesse Trémolo</label>
+              <span class="value-readout" id="val_trem_rate_hz">2.0 Hz</span>
+            </div>
+            <input type="range" id="tremRate" min="0" max="20" step="0.1">
+          </div>
+
+          <div class="slider-row">
+            <div class="slider-label">
+              <label for="tremDepth">Profondeur Trémolo</label>
+              <span class="value-readout" id="val_trem_depth">0 %</span>
+            </div>
+            <input type="range" id="tremDepth" min="0" max="1" step="0.01">
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <!-- Clavier de test 17 touches -->
+    <section class="card keyboard-panel">
+      <div class="keyboard-header">
+        <div class="keyboard-title">
+          <h2>Clavier de test (17 touches)</h2>
+          <span class="hint">Clavier PC : rangées A–; / W–P · touches - / = pour changer d'octave</span>
+        </div>
+        <div class="keyboard-controls">
+          <button id="btnPcAudio" class="btn btn-audio-on btn-sm" title="Activer ou couper le synthé dans les haut-parleurs de l'ordinateur">
+            Audio PC : ON
+          </button>
+          <label class="toggle" title="Émule la quantification 8 bits du DAC interne de l'ESP32">
+            <input type="checkbox" id="dac8BitToggle" checked>
+            <span class="toggle-track"></span>
+            <span class="toggle-label">DAC 8-bit</span>
+          </label>
+          <div class="field-inline">
+            <label>Octave</label>
+            <div class="segmented" id="octaveGroup">
+              <button type="button" data-value="1">1</button>
+              <button type="button" data-value="2">2</button>
+              <button type="button" data-value="3">3</button>
+              <button type="button" data-value="4">4</button>
+              <button type="button" data-value="5">5</button>
+              <button type="button" data-value="6">6</button>
+            </div>
+          </div>
+          <button id="btnPanic" class="btn btn-ghost btn-sm">Panic (Stop)</button>
+        </div>
+      </div>
+
+      <div class="piano" id="pianoKeys"></div>
+    </section>
+
+    <!-- Console série pliable -->
+    <details class="card log-panel">
+      <summary>Console série ESP32</summary>
+      <div class="log-toolbar">
+        <span class="hint">Journaux ESP-IDF et trames de synchronisation</span>
+        <button id="btnClearLog" class="btn btn-ghost btn-sm">Effacer</button>
+      </div>
+      <pre id="serialLog" class="serial-log"></pre>
+    </details>
+  </div>
+
+  <!-- Toast de notification -->
+  <div id="toast" class="toast hidden"></div>
+
+  <script src="web_synth.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>

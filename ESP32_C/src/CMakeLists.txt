@@ -1,0 +1,15 @@
+idf_component_register(
+    SRCS
+        "main.c"
+        "key_matrix.c"
+        "buttons.c"
+        "effects.c"
+        "presets.c"
+        "synth_engine.c"
+        "audio_out.c"
+        "serial_ctrl.c"
+        "ble_midi.c"
+    INCLUDE_DIRS
+        "."
+        "../include"
+)

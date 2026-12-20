@@ -1,0 +1,12 @@
+.pio
+.cache
+.DS_Store
+compile_commands.json
+sdkconfig.esp32dev
+sdkconfig.esp32dev.old
+editor/__pycache__/
+.vscode/.browse.c_cpp.db*
+.vscode/c_cpp_properties.json
+.vscode/extensions.json
+.vscode/launch.json
+.vscode/ipch
