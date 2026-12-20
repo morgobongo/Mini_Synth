@@ -306,6 +306,11 @@ def build_banks_response(store: dict) -> dict:
     }
 
 
+class ReusableThreadingHTTPServer(ThreadingHTTPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
+
 class EditorRequestHandler(SimpleHTTPRequestHandler):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, directory=str(EDITOR_DIR), **kwargs)
@@ -314,7 +319,6 @@ class EditorRequestHandler(SimpleHTTPRequestHandler):
         self.send_header("Access-Control-Allow-Origin", "*")
         self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
         self.send_header("Access-Control-Allow-Headers", "Content-Type")
-        self.send_header("Cache-Control", "no-store")
 
     def _send_json(self, status: int, payload: dict):
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
@@ -531,7 +535,7 @@ def main():
     args = parser.parse_args()
 
     url = f"http://127.0.0.1:{args.port}/"
-    server = ThreadingHTTPServer(("127.0.0.1", args.port), EditorRequestHandler)
+    server = ReusableThreadingHTTPServer(("127.0.0.1", args.port), EditorRequestHandler)
     print(f"Éditeur Synth ESP32 prêt sur {url}")
     print(f"Banques       : {BANKS_JSON_PATH}")
     print(f"Cible C ESP32 : {PRESETS_C_PATH}")

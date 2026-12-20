@@ -1,11 +1,11 @@
 "use strict";
 
 // ---------------------------------------------------------------------------
-// CONSTANTES ET VALEURS D'USINE (miroir de src/presets.c pour le mode aperçu)
+// CONSTANTES ET VALEURS FACTORY DEFAULT
 // ---------------------------------------------------------------------------
 const PRESETS_COUNT = 8;
-const PROTO_PREFIX = "@SYNTH:";
 const FACTORY_BANK_ID = "factory_default";
+const COPIED_PRESET_STORAGE_KEY = "synth_esp32_copied_preset";
 const LOCAL_SERVER_BASES =
   window.location.protocol === "http:" || window.location.protocol === "https:"
     ? ["", "http://127.0.0.1:8080"]
@@ -127,32 +127,56 @@ const state = {
   dirtySlots: new Array(PRESETS_COUNT).fill(false),
   activeSlot: 0,
   octave: 3,
-  connected: false,
-  synced: false,
   pcAudioEnabled: true,
-  pushLocalOnSync: false,
+  usbConnected: false,
   copiedPreset: null,
-  presetsFileHandle: null,
 };
 
-// Synthétiseur local dans le navigateur (Web Audio API)
 const localSynth = new window.LocalWebAudioSynth();
 
-// État Web Serial
-let serialPort = null;
-let serialReader = null;
-let serialWriter = null;
-let readLoopActive = false;
-let rxTextBuffer = "";
-let syncTimers = [];
-let txChain = Promise.resolve();
+let dragFromSlot = null;
+let deleteConfirmBankId = null;
+let deleteConfirmTimer = null;
+let resolvedServerBase = null;
 
-// File de régulation pour les glissements de sliders en temps réel
-const pendingPatch = {
+// État connexion USB série (Web Serial API)
+let serialPort = null;
+let serialWriter = null;
+let serialTxChain = Promise.resolve();
+let serialSyncTimer = null;
+const pendingSerialParams = {
   slot: null,
   fields: {},
   timerId: null,
 };
+
+const SERIAL_PARAM_KEYS = [
+  "num_voices",
+  "osc1_wave",
+  "osc1_octave",
+  "osc1_level",
+  "osc2_wave",
+  "osc2_octave",
+  "osc2_detune_cents",
+  "osc2_level",
+  "noise_level",
+  "ring_mod_level",
+  "glide_ms",
+  "attack_ms",
+  "decay_ms",
+  "sustain_level",
+  "release_ms",
+  "filter_enabled",
+  "filter_type",
+  "filter_cutoff_hz",
+  "filter_contour",
+  "mod_type",
+  "vib_rate_hz",
+  "vib_depth_semitones",
+  "trem_rate_hz",
+  "trem_depth",
+  "master_volume",
+];
 
 // ---------------------------------------------------------------------------
 // RÉFÉRENCES DOM
@@ -162,29 +186,21 @@ const $ = (id) => document.getElementById(id);
 const els = {
   statusDot: $("statusDot"),
   statusText: $("statusText"),
-  browserWarning: $("browserWarning"),
   btnConnect: $("btnConnect"),
-  btnSaveSlot: $("btnSaveSlot"),
-  btnSaveAll: $("btnSaveAll"),
-  btnCopyCode: $("btnCopyCode"),
   bankSelect: $("bankSelect"),
   bankStatusPill: $("bankStatusPill"),
   btnNewBank: $("btnNewBank"),
   btnRenameBank: $("btnRenameBank"),
   btnDeleteBank: $("btnDeleteBank"),
   btnCompileBank: $("btnCompileBank"),
-  btnCopyPreset: $("btnCopyPreset"),
-  btnPastePreset: $("btnPastePreset"),
-  btnResetSlot: $("btnResetSlot"),
-  btnResetAll: $("btnResetAll"),
-  btnPcAudio: $("btnPcAudio"),
-  dac8BitToggle: $("dac8BitToggle"),
-  btnPanic: $("btnPanic"),
-  btnClearLog: $("btnClearLog"),
   presetBank: $("presetBank"),
   activeSlotBadge: $("activeSlotBadge"),
   presetName: $("presetName"),
   voiceModeGroup: $("voiceModeGroup"),
+  btnCopyPreset: $("btnCopyPreset"),
+  btnPastePreset: $("btnPastePreset"),
+  btnResetSlot: $("btnResetSlot"),
+  btnResetAll: $("btnResetAll"),
   osc1WaveGroup: $("osc1WaveGroup"),
   osc1Octave: $("osc1Octave"),
   osc1Level: $("osc1Level"),
@@ -199,7 +215,6 @@ const els = {
   masterVolume: $("masterVolume"),
   attackMs: $("attackMs"),
   decayMs: $("decayMs"),
-  sustainLevel: $("sustainLevel"),
   releaseMs: $("releaseMs"),
   adsrFill: $("adsrFill"),
   adsrLine: $("adsrLine"),
@@ -207,7 +222,6 @@ const els = {
   filterControls: $("filterControls"),
   filterTypeGroup: $("filterTypeGroup"),
   filterCutoff: $("filterCutoff"),
-  filterResonance: $("filterResonance"),
   filterContour: $("filterContour"),
   modTypeGroup: $("modTypeGroup"),
   vibGroup: $("vibGroup"),
@@ -216,18 +230,17 @@ const els = {
   tremGroup: $("tremGroup"),
   tremRate: $("tremRate"),
   tremDepth: $("tremDepth"),
+  btnPcAudio: $("btnPcAudio"),
   octaveGroup: $("octaveGroup"),
   pianoKeys: $("pianoKeys"),
-  serialLog: $("serialLog"),
   toast: $("toast"),
 };
 
 // ---------------------------------------------------------------------------
-// OUTILS DE CONVERSION LOGARITHMIQUE (sliders musicaux)
+// OUTILS
 // ---------------------------------------------------------------------------
 function logToVal(pos, minVal, maxVal) {
-  const t = pos / 1000;
-  return minVal * Math.pow(maxVal / minVal, t);
+  return minVal * Math.pow(maxVal / minVal, pos / 1000);
 }
 
 function valToLog(val, minVal, maxVal) {
@@ -244,254 +257,112 @@ function showToast(msg) {
   }, 2600);
 }
 
-function appendLog(line) {
-  const maxLines = 180;
-  const lines = els.serialLog.textContent ? els.serialLog.textContent.split("\n") : [];
-  lines.push(line);
-  if (lines.length > maxLines) {
-    lines.splice(0, lines.length - maxLines);
+function getSelectedBank() {
+  return state.banks.find((b) => b.id === state.selectedBankId) || state.banks[0];
+}
+
+function getFactoryPresetsCopy() {
+  const factoryBank = state.banks.find((b) => b.id === FACTORY_BANK_ID);
+  if (factoryBank && Array.isArray(factoryBank.presets) && factoryBank.presets.length === PRESETS_COUNT) {
+    return factoryBank.presets.map((p) => ({ ...p }));
   }
-  els.serialLog.textContent = lines.join("\n");
-  els.serialLog.scrollTop = els.serialLog.scrollHeight;
+  return FACTORY_DEFAULTS.map((p) => ({ ...p }));
+}
+
+function updateTopStatus() {
+  els.statusDot.classList.toggle("connected", state.usbConnected || state.serverAvailable);
+  els.btnConnect.classList.toggle("connected", state.usbConnected);
+  els.btnConnect.textContent = state.usbConnected ? "Déconnecter" : "Connecter";
+
+  if (state.usbConnected) {
+    els.statusText.textContent = state.pcAudioEnabled
+      ? "Synthé connecté (USB) · Son PC actif"
+      : "Synthé connecté (USB)";
+  } else {
+    els.statusText.textContent = state.pcAudioEnabled ? "Audio PC actif" : "Audio PC coupé";
+  }
 }
 
 // ---------------------------------------------------------------------------
-// COMMUNICATION WEB SERIAL
+// CONNEXION USB SÉRIE TEMPS RÉEL (commandes texte simples vers serial_ctrl.c)
 // ---------------------------------------------------------------------------
-function sendRawCommand(cmd) {
-  if (!state.connected || !serialWriter) return Promise.resolve();
-  const data = new TextEncoder().encode(cmd + "\n");
-  // Garantit l'envoi strictement séquentiel des commandes sur le port série
-  txChain = txChain
+function sendSerialLines(text) {
+  if (!state.usbConnected || !serialWriter) return;
+  const encoded = new TextEncoder().encode(text);
+  serialTxChain = serialTxChain
     .then(() => {
-      if (!state.connected || !serialWriter) return;
-      return serialWriter.write(data);
+      if (state.usbConnected && serialWriter) {
+        return serialWriter.write(encoded);
+      }
     })
-    .catch((err) => {
-      appendLog(`[ERR TX] ${err.message}`);
+    .catch(() => {
+      disconnectSerial();
     });
-  return txChain;
 }
 
-function flushPendingPatch() {
-  if (pendingPatch.timerId !== null) {
-    clearTimeout(pendingPatch.timerId);
-    pendingPatch.timerId = null;
-  }
-  if (pendingPatch.slot === null) return;
-  const keys = Object.keys(pendingPatch.fields);
-  if (keys.length === 0) return;
-
-  const slot = pendingPatch.slot;
-  const payload = JSON.stringify(pendingPatch.fields);
-  pendingPatch.fields = {};
-  pendingPatch.slot = null;
-  sendRawCommand(`SET ${slot} ${payload}`);
+function sendSerialCmd(line) {
+  sendSerialLines(line + "\n");
 }
 
-function scheduleFieldUpdate(field, value) {
-  const slot = state.activeSlot;
-  state.presets[slot][field] = value;
-  state.dirtySlots[slot] = true;
-  renderPresetBank();
-  renderBankBar();
-
-  // Met à jour le synthé navigateur immédiatement sans latence
-  localSynth.updatePreset(state.presets[slot]);
-
-  if (!state.connected) return;
-
-  // Si on change de slot avant l'envoi, vide d'abord l'ancien slot
-  if (pendingPatch.slot !== null && pendingPatch.slot !== slot) {
-    flushPendingPatch();
+function flushSerialParams() {
+  if (pendingSerialParams.timerId !== null) {
+    clearTimeout(pendingSerialParams.timerId);
+    pendingSerialParams.timerId = null;
   }
-  pendingPatch.slot = slot;
-  pendingPatch.fields[field] = value;
+  if (pendingSerialParams.slot === null) return;
 
-  if (pendingPatch.timerId === null) {
-    pendingPatch.timerId = setTimeout(flushPendingPatch, 32);
-  }
-}
+  const entries = Object.entries(pendingSerialParams.fields);
+  const slot = pendingSerialParams.slot;
+  pendingSerialParams.fields = {};
+  pendingSerialParams.slot = null;
+  if (entries.length === 0) return;
 
-function clearSyncTimers() {
-  for (const id of syncTimers) clearTimeout(id);
-  syncTimers = [];
-}
-
-function requestInitialSync() {
-  clearSyncTimers();
-  state.synced = false;
-
-  // Si l'utilisateur a travaillé des sons hors-ligne, propose de les pousser vers l'ESP32
-  const hasLocalEdits = state.dirtySlots.some(Boolean);
-  state.pushLocalOnSync = false;
-  if (hasLocalEdits) {
-    const keepLocal = confirm(
-      "Tu as des modifications locales non sauvegardées.\n\n" +
-      "OK : envoyer tes presets du navigateur vers l'ESP32\n" +
-      "Annuler : charger les presets actuellement dans l'ESP32"
-    );
-    state.pushLocalOnSync = keepLocal;
-  }
-
-  const syncCmd = state.pushLocalOnSync ? "PING" : "GET_ALL";
-  sendRawCommand(syncCmd);
-
-  // Relance si l'ESP32 a redémarré à l'ouverture du port série
-  syncTimers.push(setTimeout(() => {
-    if (state.connected && !state.synced) sendRawCommand(syncCmd);
-  }, 950));
-  syncTimers.push(setTimeout(() => {
-    if (state.connected && !state.synced) sendRawCommand(syncCmd);
-  }, 2100));
-}
-
-function pushAllPresetsToEsp32() {
-  for (let i = 0; i < PRESETS_COUNT; i++) {
-    sendRawCommand(`SET ${i} ${JSON.stringify(state.presets[i])}`);
-  }
-  sendRawCommand(`SELECT ${state.activeSlot}`);
-  sendRawCommand(`OCTAVE ${state.octave}`);
-  showToast("Presets locaux envoyés vers l'ESP32 (pense à sauvegarder en Flash)");
-}
-
-function handleProtocolMessage(msg) {
-  if (msg.type === "hello") {
-    state.synced = true;
-    clearSyncTimers();
-    els.statusText.textContent = "Connecté à l'ESP32 (115200 bauds)";
-
-    if (state.pushLocalOnSync) {
-      state.pushLocalOnSync = false;
-      pushAllPresetsToEsp32();
-      return;
-    }
-
-    if (typeof msg.active === "number") state.activeSlot = msg.active;
-    if (typeof msg.octave === "number") state.octave = msg.octave;
-    localSynth.setOctave(state.octave);
-    localSynth.loadPreset(state.presets[state.activeSlot]);
-    renderAll();
-    return;
-  }
-
-  if (msg.type === "preset" && typeof msg.index === "number" && msg.data) {
-    if (msg.index >= 0 && msg.index < PRESETS_COUNT) {
-      state.presets[msg.index] = { ...FACTORY_DEFAULTS[msg.index], ...msg.data };
-      state.dirtySlots[msg.index] = false;
-      renderPresetBank();
-      if (msg.index === state.activeSlot) {
-        localSynth.loadPreset(state.presets[msg.index]);
-        renderActivePreset();
-      }
-    }
-    return;
-  }
-
-  if (msg.type === "state") {
-    if (typeof msg.active === "number") state.activeSlot = msg.active;
-    if (typeof msg.octave === "number") state.octave = msg.octave;
-    localSynth.setOctave(state.octave);
-    localSynth.loadPreset(state.presets[state.activeSlot]);
-    renderPresetBank();
-    renderActivePreset();
-    renderOctave();
-    return;
-  }
-
-  if (msg.type === "ack") {
-    if (msg.cmd === "save" && msg.ok && typeof msg.index === "number") {
-      state.dirtySlots[msg.index] = false;
-      renderPresetBank();
-      showToast(`Preset P${msg.index} sauvegardé en flash ESP32`);
-    } else if (msg.cmd === "save_all" && msg.ok) {
-      state.dirtySlots.fill(false);
-      renderPresetBank();
-      showToast("Les 8 presets sont sauvegardés en flash ESP32");
-    } else if (msg.cmd === "reset" && msg.ok && typeof msg.index === "number") {
-      state.dirtySlots[msg.index] = false;
-      renderPresetBank();
-      showToast(`Preset P${msg.index} réinitialisé (usine)`);
-    } else if (msg.cmd === "reset_all" && msg.ok) {
-      state.dirtySlots.fill(false);
-      renderPresetBank();
-      showToast("Tous les presets réinitialisés (usine)");
-    } else if (!msg.ok) {
-      showToast(`Erreur ESP32 sur "${msg.cmd}"`);
-    }
-    return;
-  }
-
-  if (msg.type === "err") {
-    appendLog(`[PROTO ERR] ${msg.msg}`);
-  }
-}
-
-function processIncomingLine(rawLine) {
-  const line = rawLine.trim();
-  if (!line) return;
-
-  const protoIdx = line.indexOf(PROTO_PREFIX);
-  if (protoIdx >= 0) {
-    const jsonPart = line.slice(protoIdx + PROTO_PREFIX.length);
-    try {
-      const msg = JSON.parse(jsonPart);
-      handleProtocolMessage(msg);
-      return;
-    } catch (_err) {
-      appendLog(`[JSON INVALID] ${line}`);
-      return;
+  let batch = "";
+  for (const [key, val] of entries) {
+    const numVal = typeof val === "boolean" ? (val ? 1 : 0) : Number(val);
+    if (!Number.isNaN(numVal)) {
+      batch += `PARAM ${slot} ${key} ${numVal}\n`;
     }
   }
+  if (batch) sendSerialLines(batch);
+}
 
-  appendLog(line);
+function queueSerialParam(slot, field, value) {
+  if (!state.usbConnected || !SERIAL_PARAM_KEYS.includes(field)) return;
 
-  // Déclenche la synchronisation dès que l'ESP32 termine son démarrage
-  if (line.includes("Control ready") && state.connected && !state.synced) {
-    sendRawCommand(state.pushLocalOnSync ? "PING" : "GET_ALL");
+  if (pendingSerialParams.slot !== null && pendingSerialParams.slot !== slot) {
+    flushSerialParams();
+  }
+  pendingSerialParams.slot = slot;
+  pendingSerialParams.fields[field] = value;
+
+  if (pendingSerialParams.timerId === null) {
+    pendingSerialParams.timerId = setTimeout(flushSerialParams, 25);
   }
 }
 
-async function startReadLoop() {
-  const decoder = new TextDecoder();
-  readLoopActive = true;
-  rxTextBuffer = "";
+function pushPresetToEsp32(slot) {
+  if (!state.usbConnected) return;
+  flushSerialParams();
+  const p = state.presets[slot];
+  if (!p) return;
 
-  try {
-    serialReader = serialPort.readable.getReader();
-    while (readLoopActive) {
-      const { value, done } = await serialReader.read();
-      if (done) break;
-      if (value) {
-        rxTextBuffer += decoder.decode(value, { stream: true });
-        let nlIdx;
-        while ((nlIdx = rxTextBuffer.indexOf("\n")) >= 0) {
-          const line = rxTextBuffer.slice(0, nlIdx);
-          rxTextBuffer = rxTextBuffer.slice(nlIdx + 1);
-          processIncomingLine(line);
-        }
-      }
-    }
-  } catch (err) {
-    if (readLoopActive) {
-      appendLog(`[PORT FERMÉ] ${err.message}`);
-      await disconnectSerial();
-    }
-  } finally {
-    if (serialReader) {
-      try {
-        serialReader.releaseLock();
-      } catch (_e) {
-        // Ignoré lors de la fermeture
-      }
-      serialReader = null;
+  let batch = "";
+  for (const key of SERIAL_PARAM_KEYS) {
+    const val = p[key];
+    const numVal = typeof val === "boolean" ? (val ? 1 : 0) : Number(val);
+    if (!Number.isNaN(numVal)) {
+      batch += `PARAM ${slot} ${key} ${numVal}\n`;
     }
   }
+  batch += `SELECT ${slot}\n`;
+  batch += `OCTAVE ${state.octave}\n`;
+  sendSerialLines(batch);
 }
 
 async function connectSerial() {
   if (!("serial" in navigator)) {
-    els.browserWarning.classList.remove("hidden");
+    showToast("Web Serial requis : ouvre dans Chrome ou Edge pour connecter le synthé");
     return;
   }
 
@@ -500,92 +371,162 @@ async function connectSerial() {
     await serialPort.open({ baudRate: 115200 });
     serialWriter = serialPort.writable.getWriter();
 
-    state.connected = true;
-    // Coupe l'audio PC par défaut lors de la connexion USB pour éviter le doublon sonore
+    state.usbConnected = true;
     setPcAudioEnabled(false);
-    updateConnectionUI();
-    appendLog("--- Port USB ouvert (115200 bauds) ---");
+    updateTopStatus();
 
-    startReadLoop();
-    requestInitialSync();
+    // Envoie le preset actif tout de suite, puis relance après 1,1 s si l'ESP32 a redémarré
+    pushPresetToEsp32(state.activeSlot);
+    clearTimeout(serialSyncTimer);
+    serialSyncTimer = setTimeout(() => {
+      if (state.usbConnected) pushPresetToEsp32(state.activeSlot);
+    }, 1100);
+
+    showToast("Synthé connecté en USB");
   } catch (err) {
     if (err.name !== "NotFoundError") {
       showToast(`Connexion impossible : ${err.message}`);
-      appendLog(`[ERR CONNEXION] ${err.message}`);
     }
   }
 }
 
 async function disconnectSerial() {
-  clearSyncTimers();
-  flushPendingPatch();
-  readLoopActive = false;
+  clearTimeout(serialSyncTimer);
+  flushSerialParams();
 
-  if (serialReader) {
+  const writer = serialWriter;
+  const port = serialPort;
+  serialWriter = null;
+  serialPort = null;
+  state.usbConnected = false;
+
+  if (writer) {
     try {
-      await serialReader.cancel();
+      writer.releaseLock();
     } catch (_e) {
       // Ignoré
     }
   }
-  if (serialWriter) {
+  if (port) {
     try {
-      serialWriter.releaseLock();
+      await port.close();
     } catch (_e) {
       // Ignoré
     }
-    serialWriter = null;
-  }
-  if (serialPort) {
-    try {
-      await serialPort.close();
-    } catch (_e) {
-      // Ignoré
-    }
-    serialPort = null;
   }
 
-  state.connected = false;
-  state.synced = false;
   setPcAudioEnabled(true);
-  updateConnectionUI();
-  appendLog("--- Déconnecté ---");
+  updateTopStatus();
+  showToast("Synthé déconnecté");
 }
 
 function setPcAudioEnabled(enabled) {
   state.pcAudioEnabled = Boolean(enabled);
   localSynth.setEnabled(state.pcAudioEnabled);
-  els.btnPcAudio.textContent = state.pcAudioEnabled ? "Audio PC : ON" : "Audio PC : OFF";
+  els.btnPcAudio.textContent = state.pcAudioEnabled ? "Son : ON" : "Son : OFF";
   els.btnPcAudio.classList.toggle("btn-audio-on", state.pcAudioEnabled);
   els.btnPcAudio.classList.toggle("btn-audio-off", !state.pcAudioEnabled);
-  if (!state.connected) {
-    els.statusText.textContent = state.pcAudioEnabled
-      ? "Mode navigateur (Audio PC actif)"
-      : "Mode navigateur (Audio PC coupé)";
+  updateTopStatus();
+}
+
+function updateField(field, value) {
+  const slot = state.activeSlot;
+  const wasSlotDirty = state.dirtySlots[slot];
+  const wasAnyDirty = state.dirtySlots.some(Boolean);
+
+  state.presets[slot][field] = value;
+  state.dirtySlots[slot] = true;
+  localSynth.updatePreset(state.presets[slot]);
+  queueSerialParam(slot, field, value);
+
+  // Met à jour uniquement l'élément modifié sans reconstruire tout le DOM à chaque pixel
+  const slotBtn = els.presetBank.children[slot];
+  if (slotBtn) {
+    if (field === "name") {
+      const nameEl = slotBtn.querySelector(".preset-slot-name");
+      if (nameEl) nameEl.textContent = value;
+    } else if (field === "num_voices") {
+      const badgeEl = slotBtn.querySelector(".preset-slot-top span");
+      if (badgeEl) badgeEl.textContent = `P${slot} · ${value > 1 ? "POLY" : "MONO"}`;
+    }
+    if (!wasSlotDirty) {
+      const topEl = slotBtn.querySelector(".preset-slot-top");
+      if (topEl && !topEl.querySelector(".dirty-dot")) {
+        const dot = document.createElement("span");
+        dot.className = "dirty-dot";
+        dot.title = "Modifié (non sauvegardé)";
+        topEl.appendChild(dot);
+      }
+    }
+  }
+
+  if (!wasAnyDirty) {
+    renderBankBar();
   }
 }
 
-function updateConnectionUI() {
-  els.statusDot.classList.toggle("connected", state.connected);
-  els.btnConnect.classList.toggle("connected", state.connected);
-  els.btnConnect.textContent = state.connected ? "Déconnecter" : "Connecter USB";
-  els.statusText.textContent = state.connected
-    ? "Synchronisation avec l'ESP32..."
-    : state.pcAudioEnabled
-      ? "Mode navigateur (Audio PC actif)"
-      : "Mode navigateur (Audio PC coupé)";
+// ---------------------------------------------------------------------------
+// API DU SERVEUR LOCAL (editor/server.py)
+// ---------------------------------------------------------------------------
+async function apiRequest(path, method = "GET", bodyObj = null) {
+  const bases =
+    resolvedServerBase !== null
+      ? [resolvedServerBase, ...LOCAL_SERVER_BASES.filter((b) => b !== resolvedServerBase)]
+      : LOCAL_SERVER_BASES;
 
-  els.btnSaveSlot.disabled = !state.connected;
-  els.btnSaveAll.disabled = !state.connected;
+  for (const base of bases) {
+    try {
+      const opts = { method, cache: "no-store" };
+      if (bodyObj !== null) {
+        opts.headers = { "Content-Type": "application/json" };
+        opts.body = JSON.stringify(bodyObj);
+      }
+      const resp = await fetch(`${base}${path}`, opts);
+      const ctype = resp.headers.get("content-type") || "";
+      if (!ctype.includes("application/json")) continue;
+      const json = await resp.json();
+      if (json && typeof json.ok === "boolean") {
+        resolvedServerBase = base;
+        state.serverAvailable = true;
+        updateTopStatus();
+        return { status: resp.status, data: json };
+      }
+    } catch (_err) {
+      // Serveur local absent sur cette base
+    }
+  }
+  resolvedServerBase = null;
+  state.serverAvailable = false;
+  updateTopStatus();
+  renderBankBar();
+  return null;
+}
+
+function applyBanksPayload(data, selectBankId = null) {
+  if (!data || !Array.isArray(data.banks) || data.banks.length === 0) return;
+
+  state.banks = data.banks.map((b) => ({
+    ...b,
+    presets: b.presets.map((p, i) => ({ ...FACTORY_DEFAULTS[i], ...p })),
+  }));
+  state.compiledBankId = data.compiled_bank || FACTORY_BANK_ID;
+
+  const targetId = selectBankId || data.active_bank || state.selectedBankId;
+  const found = state.banks.find((b) => b.id === targetId) || state.banks[0];
+  state.selectedBankId = found.id;
+  state.presets = found.presets.map((p) => ({ ...p }));
+  state.dirtySlots.fill(false);
+
+  localSynth.loadPreset(state.presets[state.activeSlot]);
+  pushPresetToEsp32(state.activeSlot);
+  renderAll();
 }
 
 // ---------------------------------------------------------------------------
-// EXPORT / MISE À JOUR DE src/presets.c
+// EXPORT CODE C (presse-papiers)
 // ---------------------------------------------------------------------------
 function fmtFloat(val, decimals = 2) {
-  const num = Number(val);
-  let s = num.toFixed(decimals);
-  // Conserve au moins une décimale (ex. 1.0f, 0.55f)
+  let s = Number(val).toFixed(decimals);
   s = s.replace(/(\.\d*?[1-9])0+$/, "$1").replace(/\.0+$/, ".0");
   return `${s}f`;
 }
@@ -637,7 +578,7 @@ function generateFactoryPresetsCBlock() {
     );
     lines.push(
       `        .filter_cutoff_hz = ${fmtFloat(p.filter_cutoff_hz, 1)}, ` +
-      `.filter_resonance = ${fmtFloat(p.filter_resonance, 2)}, ` +
+      `.filter_resonance = 0.0f, ` +
       `.filter_contour = ${fmtFloat(p.filter_contour, 2)},`
     );
     lines.push(`        .mod_type = ${MOD_ENUM_NAMES[p.mod_type] || "MOD_TYPE_NONE"},`);
@@ -658,62 +599,28 @@ function generateFactoryPresetsCBlock() {
   return lines.join("\n");
 }
 
-function getSelectedBank() {
-  return state.banks.find((b) => b.id === state.selectedBankId) || state.banks[0];
-}
-
-function getFactoryPresetsCopy() {
-  const factoryBank = state.banks.find((b) => b.id === FACTORY_BANK_ID);
-  if (factoryBank && Array.isArray(factoryBank.presets) && factoryBank.presets.length === PRESETS_COUNT) {
-    return factoryBank.presets.map((p) => ({ ...p }));
+async function copyCBlockToClipboard() {
+  const code = generateFactoryPresetsCBlock();
+  try {
+    await navigator.clipboard.writeText(code);
+    showToast("Tableau FACTORY_PRESETS copié dans le presse-papiers");
+  } catch (_err) {
+    showToast("Impossible d'accéder au presse-papiers");
   }
-  return FACTORY_DEFAULTS.map((p) => ({ ...p }));
 }
 
-async function apiRequest(path, method = "GET", bodyObj = null) {
-  for (const base of LOCAL_SERVER_BASES) {
-    try {
-      const opts = { method, cache: "no-store" };
-      if (bodyObj !== null) {
-        opts.headers = { "Content-Type": "application/json" };
-        opts.body = JSON.stringify(bodyObj);
-      }
-      const resp = await fetch(`${base}${path}`, opts);
-      const ctype = resp.headers.get("content-type") || "";
-      if (!ctype.includes("application/json")) {
-        continue;
-      }
-      const json = await resp.json();
-      if (json && typeof json.ok === "boolean") {
-        state.serverAvailable = true;
-        return { status: resp.status, data: json };
-      }
-    } catch (_err) {
-      // Serveur local absent sur cette base
-    }
+// ---------------------------------------------------------------------------
+// GESTION DES BANQUES DE SONS
+// ---------------------------------------------------------------------------
+function resetDeleteConfirmState() {
+  if (deleteConfirmTimer !== null) {
+    clearTimeout(deleteConfirmTimer);
+    deleteConfirmTimer = null;
   }
-  state.serverAvailable = false;
-  renderBankBar();
-  return null;
-}
-
-function applyBanksPayload(data, selectBankId = null) {
-  if (!data || !Array.isArray(data.banks) || data.banks.length === 0) return;
-
-  state.banks = data.banks.map((b) => ({
-    ...b,
-    presets: b.presets.map((p, i) => ({ ...FACTORY_DEFAULTS[i], ...p })),
-  }));
-  state.compiledBankId = data.compiled_bank || FACTORY_BANK_ID;
-
-  const targetId = selectBankId || data.active_bank || state.selectedBankId;
-  const found = state.banks.find((b) => b.id === targetId) || state.banks[0];
-  state.selectedBankId = found.id;
-  state.presets = found.presets.map((p) => ({ ...p }));
-  state.dirtySlots.fill(false);
-
-  localSynth.loadPreset(state.presets[state.activeSlot]);
-  renderAll();
+  deleteConfirmBankId = null;
+  els.btnDeleteBank.textContent = "Supprimer";
+  els.btnDeleteBank.classList.remove("btn-danger-confirm");
+  els.btnDeleteBank.classList.add("btn-danger-ghost");
 }
 
 function renderBankBar() {
@@ -722,7 +629,6 @@ function renderBankBar() {
   const isDirty = state.dirtySlots.some(Boolean);
   const isCompiled = bank && bank.id === state.compiledBankId;
 
-  // Reconstruit la liste déroulante des banques
   els.bankSelect.innerHTML = "";
   state.banks.forEach((b) => {
     const opt = document.createElement("option");
@@ -734,36 +640,31 @@ function renderBankBar() {
     els.bankSelect.appendChild(opt);
   });
 
-  // Met à jour la pastille d'état
-  els.bankStatusPill.classList.remove("pill-ok", "pill-warn", "pill-info");
+  els.bankStatusPill.classList.remove("status-ok", "status-warn", "status-info");
   if (!state.serverAvailable) {
-    els.bankStatusPill.textContent = "Serveur arrêté (lance python3 editor/server.py)";
-    els.bankStatusPill.classList.add("pill-warn");
+    els.bankStatusPill.title = "Serveur arrêté (lance python3 editor/server.py)";
+    els.bankStatusPill.classList.add("status-warn");
   } else if (isDirty) {
-    els.bankStatusPill.textContent = isFactory
+    els.bankStatusPill.title = isFactory
       ? "Modifiée (cloner en nouvelle banque)"
       : "Modifications non sauvegardées";
-    els.bankStatusPill.classList.add("pill-warn");
+    els.bankStatusPill.classList.add("status-warn");
   } else if (isCompiled) {
-    els.bankStatusPill.textContent = "Compilée dans src/presets.c";
-    els.bankStatusPill.classList.add("pill-ok");
+    els.bankStatusPill.title = "À jour dans presets.c";
+    els.bankStatusPill.classList.add("status-ok");
   } else {
-    els.bankStatusPill.textContent = "Non sélectionnée pour l'ESP32";
-    els.bankStatusPill.classList.add("pill-info");
+    els.bankStatusPill.title = "Non active dans presets.c";
+    els.bankStatusPill.classList.add("status-info");
   }
 
   els.btnRenameBank.disabled = !state.serverAvailable || isFactory;
   els.btnDeleteBank.disabled = !state.serverAvailable || isFactory;
   resetDeleteConfirmState();
 
-  if (isFactory && !isDirty) {
-    els.btnCompileBank.textContent = isCompiled
-      ? "Active dans presets.c"
-      : "Activer dans presets.c";
-  } else if (isFactory && isDirty) {
-    els.btnCompileBank.textContent = "Créer banque & activer";
+  if (isFactory && !isDirty && !isCompiled) {
+    els.btnCompileBank.textContent = "Activer";
   } else {
-    els.btnCompileBank.textContent = "Sauver & activer dans presets.c";
+    els.btnCompileBank.textContent = "Sauvegarder";
   }
 }
 
@@ -783,7 +684,6 @@ async function handleSelectBankChange() {
     }
   }
 
-  flushPendingPatch();
   const nextBank = state.banks.find((b) => b.id === nextId);
   if (!nextBank) return;
 
@@ -792,9 +692,7 @@ async function handleSelectBankChange() {
   state.dirtySlots.fill(false);
 
   localSynth.loadPreset(state.presets[state.activeSlot]);
-  if (state.connected) {
-    pushAllPresetsToEsp32();
-  }
+  pushPresetToEsp32(state.activeSlot);
   renderAll();
 }
 
@@ -855,28 +753,14 @@ async function handleRenameBank() {
   }
 }
 
-let deleteConfirmBankId = null;
-let deleteConfirmTimer = null;
-
-function resetDeleteConfirmState() {
-  if (deleteConfirmTimer !== null) {
-    clearTimeout(deleteConfirmTimer);
-    deleteConfirmTimer = null;
-  }
-  deleteConfirmBankId = null;
-  els.btnDeleteBank.textContent = "Supprimer banque";
-  els.btnDeleteBank.classList.remove("btn-danger-confirm");
-  els.btnDeleteBank.classList.add("btn-danger-ghost");
-}
-
 async function handleDeleteBank() {
   const bank = getSelectedBank();
   if (!bank || bank.readonly) return;
 
-  // Confirmation directe en 2 clics (évite les blocages de popup confirm())
+  // Confirmation directe en 2 clics sans popup
   if (deleteConfirmBankId !== bank.id) {
     deleteConfirmBankId = bank.id;
-    els.btnDeleteBank.textContent = `Confirmer (${bank.name}) ?`;
+    els.btnDeleteBank.textContent = "Confirmer ?";
     els.btnDeleteBank.classList.remove("btn-danger-ghost");
     els.btnDeleteBank.classList.add("btn-danger-confirm");
     clearTimeout(deleteConfirmTimer);
@@ -899,7 +783,6 @@ async function handleSaveAndCompileBank() {
   const bank = getSelectedBank();
   const isDirty = state.dirtySlots.some(Boolean);
 
-  // Vérifie si le serveur local répond (même s'il a été démarré après l'ouverture de la page)
   if (!state.serverAvailable) {
     const ping = await apiRequest("/api/banks", "GET");
     if (!ping) {
@@ -909,13 +792,11 @@ async function handleSaveAndCompileBank() {
     }
   }
 
-  // Si Factory Default a été modifié, crée une nouvelle banque plutôt que de l'écraser
   if (bank.readonly && isDirty) {
     await handleCreateBank(true);
     return;
   }
 
-  // Si Factory Default intact, l'active simplement dans src/presets.c
   if (bank.readonly) {
     const res = await apiRequest("/api/banks/select", "POST", { id: bank.id });
     if (res && res.data && res.data.ok) {
@@ -927,7 +808,6 @@ async function handleSaveAndCompileBank() {
     return;
   }
 
-  // Banque personnalisée : sauvegarde dans banks/banks.json + écriture dans src/presets.c
   const res = await apiRequest("/api/banks/save", "POST", {
     id: bank.id,
     presets: state.presets,
@@ -942,15 +822,84 @@ async function handleSaveAndCompileBank() {
   }
 }
 
-async function copyCBlockToClipboard() {
-  const code = generateFactoryPresetsCBlock();
+// ---------------------------------------------------------------------------
+// COPIER / COLLER ET DRAG & DROP DES PRESETS
+// ---------------------------------------------------------------------------
+function loadCopiedPresetFromStorage() {
   try {
-    await navigator.clipboard.writeText(code);
-    showToast("Tableau FACTORY_PRESETS copié dans le presse-papiers");
+    const raw = localStorage.getItem(COPIED_PRESET_STORAGE_KEY);
+    if (!raw) return;
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed === "object" && typeof parsed.name === "string") {
+      state.copiedPreset = { ...FACTORY_DEFAULTS[0], ...parsed };
+    }
   } catch (_err) {
-    appendLog("\n" + code + "\n");
-    showToast("Code C affiché dans la console série en bas");
+    // Stockage local indisponible
   }
+}
+
+function renderCopyPasteButtons() {
+  if (state.copiedPreset) {
+    els.btnPastePreset.disabled = false;
+    els.btnPastePreset.textContent = "Coller";
+    els.btnPastePreset.title = `Coller "${state.copiedPreset.name}" dans P${state.activeSlot}`;
+  } else {
+    els.btnPastePreset.disabled = true;
+    els.btnPastePreset.textContent = "Coller";
+    els.btnPastePreset.title = "Copie d'abord un preset pour pouvoir le coller ici";
+  }
+}
+
+function handleCopyPreset() {
+  const src = state.presets[state.activeSlot];
+  state.copiedPreset = { ...src };
+  try {
+    localStorage.setItem(COPIED_PRESET_STORAGE_KEY, JSON.stringify(state.copiedPreset));
+  } catch (_err) {
+    // Ignoré
+  }
+  renderCopyPasteButtons();
+  showToast(`Preset "${src.name}" (P${state.activeSlot}) copié`);
+}
+
+function handlePastePreset() {
+  if (!state.copiedPreset) return;
+
+  const slot = state.activeSlot;
+  state.presets[slot] = { ...state.copiedPreset };
+  state.dirtySlots[slot] = true;
+
+  localSynth.loadPreset(state.presets[slot]);
+  pushPresetToEsp32(slot);
+  renderAll();
+  showToast(`"${state.copiedPreset.name}" collé en P${slot} (clique Sauver & activer pour enregistrer)`);
+}
+
+function reorderPresetSlot(fromIdx, toIdx) {
+  if (fromIdx === toIdx || fromIdx < 0 || toIdx < 0) return;
+  if (fromIdx >= PRESETS_COUNT || toIdx >= PRESETS_COUNT) return;
+
+  const [movedPreset] = state.presets.splice(fromIdx, 1);
+  state.presets.splice(toIdx, 0, movedPreset);
+
+  if (state.activeSlot === fromIdx) {
+    state.activeSlot = toIdx;
+  } else if (fromIdx < state.activeSlot && state.activeSlot <= toIdx) {
+    state.activeSlot -= 1;
+  } else if (toIdx <= state.activeSlot && state.activeSlot < fromIdx) {
+    state.activeSlot += 1;
+  }
+
+  const lo = Math.min(fromIdx, toIdx);
+  const hi = Math.max(fromIdx, toIdx);
+  for (let i = lo; i <= hi; i++) {
+    state.dirtySlots[i] = true;
+  }
+
+  localSynth.loadPreset(state.presets[state.activeSlot]);
+  pushPresetToEsp32(state.activeSlot);
+  renderAll();
+  showToast(`"${movedPreset.name}" déplacé en P${toIdx} (clique Sauver & activer pour enregistrer)`);
 }
 
 // ---------------------------------------------------------------------------
@@ -961,42 +910,6 @@ function setSegmentedValue(container, val) {
   container.querySelectorAll("button").forEach((btn) => {
     btn.classList.toggle("active", btn.dataset.value === target);
   });
-}
-
-// Index du preset en cours de glisser-déposer
-let dragFromSlot = null;
-
-function reorderPresetSlot(fromIdx, toIdx) {
-  if (fromIdx === toIdx || fromIdx < 0 || toIdx < 0) return;
-  if (fromIdx >= PRESETS_COUNT || toIdx >= PRESETS_COUNT) return;
-
-  flushPendingPatch();
-
-  const [movedPreset] = state.presets.splice(fromIdx, 1);
-  state.presets.splice(toIdx, 0, movedPreset);
-
-  // Conserve la sélection sur le même preset après déplacement
-  if (state.activeSlot === fromIdx) {
-    state.activeSlot = toIdx;
-  } else if (fromIdx < state.activeSlot && state.activeSlot <= toIdx) {
-    state.activeSlot -= 1;
-  } else if (toIdx <= state.activeSlot && state.activeSlot < fromIdx) {
-    state.activeSlot += 1;
-  }
-
-  // Marque tous les emplacements déplacés comme modifiés
-  const lo = Math.min(fromIdx, toIdx);
-  const hi = Math.max(fromIdx, toIdx);
-  for (let i = lo; i <= hi; i++) {
-    state.dirtySlots[i] = true;
-  }
-
-  localSynth.loadPreset(state.presets[state.activeSlot]);
-  if (state.connected) {
-    pushAllPresetsToEsp32();
-  }
-  renderAll();
-  showToast(`"${movedPreset.name}" déplacé en P${toIdx} (clique Sauver & activer pour enregistrer)`);
 }
 
 function renderPresetBank() {
@@ -1030,15 +943,14 @@ function renderPresetBank() {
     btn.appendChild(name);
 
     btn.addEventListener("click", () => {
-      flushPendingPatch();
       state.activeSlot = idx;
       localSynth.loadPreset(state.presets[idx]);
+      pushPresetToEsp32(idx);
       renderPresetBank();
       renderActivePreset();
-      sendRawCommand(`SELECT ${idx}`);
+      renderCopyPasteButtons();
     });
 
-    // Glisser-déposer pour réordonner les 8 presets
     btn.addEventListener("dragstart", (ev) => {
       dragFromSlot = idx;
       btn.classList.add("dragging");
@@ -1078,12 +990,10 @@ function renderPresetBank() {
 }
 
 function renderAdsrCurve(p) {
-  // Représentation visuelle normalisée de la courbe ADSR
   const aW = Math.max(8, (valToLog(p.attack_ms, 1, 2000) / 1000) * 90);
   const dW = Math.max(8, (valToLog(p.decay_ms, 1, 2000) / 1000) * 90);
   const rW = Math.max(8, (valToLog(p.release_ms, 1, 3000) / 1000) * 90);
-  const sW = 320 - aW - dW - rW;
-  const sustainW = Math.max(24, sW);
+  const sustainW = Math.max(24, 320 - aW - dW - rW);
   const scale = 312 / (aW + dW + sustainW + rW);
 
   const x0 = 4;
@@ -1097,10 +1007,8 @@ function renderAdsrCurve(p) {
   const x4 = x3 + rW * scale;
 
   const linePath = `M ${x0} ${yBot} L ${x1.toFixed(1)} ${yTop} L ${x2.toFixed(1)} ${ySus.toFixed(1)} L ${x3.toFixed(1)} ${ySus.toFixed(1)} L ${x4.toFixed(1)} ${yBot}`;
-  const fillPath = `${linePath} Z`;
-
   els.adsrLine.setAttribute("d", linePath);
-  els.adsrFill.setAttribute("d", fillPath);
+  els.adsrFill.setAttribute("d", `${linePath} Z`);
 }
 
 function renderActivePreset() {
@@ -1137,37 +1045,32 @@ function renderActivePreset() {
   els.masterVolume.value = p.master_volume;
   $("val_master_volume").textContent = `${Math.round(p.master_volume * 100)} %`;
 
-  // ADSR (curseurs logarithmiques pour Attack/Decay/Release)
+  // Enveloppe
   els.attackMs.value = valToLog(p.attack_ms, 1, 2000);
   $("val_attack_ms").textContent = `${Math.round(p.attack_ms)} ms`;
   els.decayMs.value = valToLog(p.decay_ms, 1, 2000);
   $("val_decay_ms").textContent = `${Math.round(p.decay_ms)} ms`;
-  els.sustainLevel.value = p.sustain_level;
-  $("val_sustain_level").textContent = `${Math.round(p.sustain_level * 100)} %`;
   els.releaseMs.value = valToLog(p.release_ms, 1, 3000);
   $("val_release_ms").textContent = `${Math.round(p.release_ms)} ms`;
   renderAdsrCurve(p);
 
-  // Filtre SVF
+  // Filtre RC 1er ordre (LP / BP / HP ; Acid replié sur LP)
   els.filterEnabled.checked = Boolean(p.filter_enabled);
   els.filterControls.classList.toggle("dimmed", !p.filter_enabled);
-  setSegmentedValue(els.filterTypeGroup, p.filter_type);
+  const rcFilterType = p.filter_type === 1 || p.filter_type === 2 ? p.filter_type : 0;
+  setSegmentedValue(els.filterTypeGroup, rcFilterType);
   els.filterCutoff.value = valToLog(p.filter_cutoff_hz, 20, 12000);
   $("val_filter_cutoff_hz").textContent =
     p.filter_cutoff_hz >= 1000
       ? `${(p.filter_cutoff_hz / 1000).toFixed(2)} kHz`
       : `${Math.round(p.filter_cutoff_hz)} Hz`;
-  els.filterResonance.value = p.filter_resonance;
-  $("val_filter_resonance").textContent = `${Math.round(p.filter_resonance * 100)} %`;
   els.filterContour.value = p.filter_contour;
   $("val_filter_contour").textContent = `${Math.round(p.filter_contour * 100)} %`;
 
   // Modulation LFO
   setSegmentedValue(els.modTypeGroup, p.mod_type);
-  const vibActive = p.mod_type === 1 || p.mod_type === 2;
-  const tremActive = p.mod_type === 3;
-  els.vibGroup.classList.toggle("dimmed", !vibActive);
-  els.tremGroup.classList.toggle("dimmed", !tremActive);
+  els.vibGroup.classList.toggle("dimmed", p.mod_type !== 1 && p.mod_type !== 2);
+  els.tremGroup.classList.toggle("dimmed", p.mod_type !== 3);
 
   els.vibRate.value = p.vib_rate_hz;
   $("val_vib_rate_hz").textContent = `${Number(p.vib_rate_hz).toFixed(1)} Hz`;
@@ -1183,61 +1086,6 @@ function renderOctave() {
   setSegmentedValue(els.octaveGroup, state.octave);
 }
 
-const COPIED_PRESET_STORAGE_KEY = "synth_esp32_copied_preset";
-
-function loadCopiedPresetFromStorage() {
-  try {
-    const raw = localStorage.getItem(COPIED_PRESET_STORAGE_KEY);
-    if (!raw) return;
-    const parsed = JSON.parse(raw);
-    if (parsed && typeof parsed === "object" && typeof parsed.name === "string") {
-      state.copiedPreset = { ...FACTORY_DEFAULTS[0], ...parsed };
-    }
-  } catch (_err) {
-    // Stockage local indisponible
-  }
-}
-
-function renderCopyPasteButtons() {
-  if (state.copiedPreset) {
-    els.btnPastePreset.disabled = false;
-    els.btnPastePreset.textContent = `Coller "${state.copiedPreset.name}"`;
-    els.btnPastePreset.title = `Coller "${state.copiedPreset.name}" dans le slot P${state.activeSlot}`;
-  } else {
-    els.btnPastePreset.disabled = true;
-    els.btnPastePreset.textContent = "Coller preset";
-    els.btnPastePreset.title = "Copie d'abord un preset pour pouvoir le coller ici";
-  }
-}
-
-function handleCopyPreset() {
-  const src = state.presets[state.activeSlot];
-  state.copiedPreset = { ...src };
-  try {
-    localStorage.setItem(COPIED_PRESET_STORAGE_KEY, JSON.stringify(state.copiedPreset));
-  } catch (_err) {
-    // Ignoré si localStorage bloqué
-  }
-  renderCopyPasteButtons();
-  showToast(`Preset "${src.name}" (P${state.activeSlot}) copié`);
-}
-
-function handlePastePreset() {
-  if (!state.copiedPreset) return;
-  flushPendingPatch();
-
-  const slot = state.activeSlot;
-  state.presets[slot] = { ...state.copiedPreset };
-  state.dirtySlots[slot] = true;
-
-  localSynth.loadPreset(state.presets[slot]);
-  if (state.connected) {
-    sendRawCommand(`SET ${slot} ${JSON.stringify(state.presets[slot])}`);
-  }
-  renderAll();
-  showToast(`"${state.copiedPreset.name}" collé en P${slot} (clique Sauver & activer pour enregistrer)`);
-}
-
 function renderAll() {
   renderBankBar();
   renderPresetBank();
@@ -1247,7 +1095,7 @@ function renderAll() {
 }
 
 // ---------------------------------------------------------------------------
-// CLAVIER VIRTUEL 17 TOUCHES (souris + clavier PC indépendant AZERTY/QWERTY)
+// CLAVIER VIRTUEL 17 TOUCHES (souris + clavier PC)
 // ---------------------------------------------------------------------------
 const KEY_DEFS = [
   { key: 0,  note: "C",  black: false, code: "KeyA" },
@@ -1280,7 +1128,7 @@ function triggerNoteOn(keyIdx) {
   const el = keyButtons.get(keyIdx);
   if (el) el.classList.add("pressed");
   localSynth.noteOn(keyIdx);
-  sendRawCommand(`NOTE_ON ${keyIdx}`);
+  sendSerialCmd(`NOTE_ON ${keyIdx}`);
 }
 
 function triggerNoteOff(keyIdx) {
@@ -1289,7 +1137,7 @@ function triggerNoteOff(keyIdx) {
   const el = keyButtons.get(keyIdx);
   if (el) el.classList.remove("pressed");
   localSynth.noteOff(keyIdx);
-  sendRawCommand(`NOTE_OFF ${keyIdx}`);
+  sendSerialCmd(`NOTE_OFF ${keyIdx}`);
 }
 
 function releaseAllNotes() {
@@ -1299,12 +1147,11 @@ function releaseAllNotes() {
   });
   pressedKeys.clear();
   localSynth.allNotesOff();
-  sendRawCommand("PANIC");
+  sendSerialCmd("PANIC");
 }
 
 function buildPiano() {
-  const whiteDefs = KEY_DEFS.filter((k) => !k.black);
-  const whiteCount = whiteDefs.length; // 10 touches blanches
+  const whiteCount = KEY_DEFS.filter((k) => !k.black).length;
   let whiteIndex = 0;
 
   KEY_DEFS.forEach((def) => {
@@ -1314,7 +1161,6 @@ function buildPiano() {
     btn.textContent = def.note;
 
     if (def.black) {
-      // Positionne la touche noire sur la séparation entre deux blanches
       btn.style.left = `${(whiteIndex / whiteCount) * 100}%`;
     } else {
       whiteIndex++;
@@ -1349,21 +1195,19 @@ function buildPiano() {
     }
   });
 
-  // Contrôle au clavier physique PC (ignoré si le curseur est dans le champ Nom)
   const codeToKey = new Map(KEY_DEFS.map((k) => [k.code, k.key]));
   window.addEventListener("keydown", (ev) => {
     if (ev.repeat || document.activeElement === els.presetName) return;
     if (ev.metaKey || ev.ctrlKey || ev.altKey) return;
 
-    // Raccourcis - / = pour changer d'octave rapidement
     if (ev.code === "Minus" || ev.code === "Equal") {
       ev.preventDefault();
       const nextOct = Math.max(1, Math.min(6, state.octave + (ev.code === "Equal" ? 1 : -1)));
       if (nextOct !== state.octave) {
         state.octave = nextOct;
         localSynth.setOctave(nextOct);
+        sendSerialCmd(`OCTAVE ${nextOct}`);
         renderOctave();
-        sendRawCommand(`OCTAVE ${nextOct}`);
       }
       return;
     }
@@ -1382,16 +1226,13 @@ function buildPiano() {
     }
   });
 
-  // Coupe proprement les notes si la fenêtre perd le focus
   window.addEventListener("blur", () => {
-    if (pressedKeys.size > 0) {
-      releaseAllNotes();
-    }
+    if (pressedKeys.size > 0) releaseAllNotes();
   });
 }
 
 // ---------------------------------------------------------------------------
-// LIAISON DES ÉVÉNEMENTS DE CONTRÔLE
+// LIAISON DES CONTRÔLES
 // ---------------------------------------------------------------------------
 function bindSegmented(container, field, onAfter) {
   container.addEventListener("click", (ev) => {
@@ -1399,7 +1240,7 @@ function bindSegmented(container, field, onAfter) {
     if (!btn) return;
     const val = Number(btn.dataset.value);
     setSegmentedValue(container, val);
-    scheduleFieldUpdate(field, val);
+    updateField(field, val);
     if (onAfter) onAfter(val);
   });
 }
@@ -1408,7 +1249,7 @@ function bindLinearSlider(input, field, formatter, parser = parseFloat) {
   input.addEventListener("input", () => {
     const val = parser(input.value);
     $(`val_${field}`).textContent = formatter(val);
-    scheduleFieldUpdate(field, val);
+    updateField(field, val);
     if (field === "sustain_level") renderAdsrCurve(state.presets[state.activeSlot]);
   });
 }
@@ -1418,123 +1259,78 @@ function bindLogSlider(input, field, minVal, maxVal, formatter, isAdsr = false) 
     const raw = logToVal(Number(input.value), minVal, maxVal);
     const val = Math.round(raw * 10) / 10;
     $(`val_${field}`).textContent = formatter(val);
-    scheduleFieldUpdate(field, val);
+    updateField(field, val);
     if (isAdsr) renderAdsrCurve(state.presets[state.activeSlot]);
   });
 }
 
 function bindEvents() {
+  // Connexion USB au synthé
   els.btnConnect.addEventListener("click", () => {
-    if (state.connected) {
+    if (state.usbConnected) {
       disconnectSerial();
     } else {
       connectSerial();
     }
   });
 
-  els.btnSaveSlot.addEventListener("click", () => {
-    flushPendingPatch();
-    sendRawCommand(`SAVE ${state.activeSlot}`);
-  });
-
-  els.btnSaveAll.addEventListener("click", () => {
-    flushPendingPatch();
-    sendRawCommand("SAVE_ALL");
-  });
-
-  els.btnCopyCode.addEventListener("click", copyCBlockToClipboard);
-
-  // Gestion des banques de sons
+  // Banques
   els.bankSelect.addEventListener("change", handleSelectBankChange);
   els.btnNewBank.addEventListener("click", () => handleCreateBank(false));
   els.btnRenameBank.addEventListener("click", handleRenameBank);
   els.btnDeleteBank.addEventListener("click", handleDeleteBank);
   els.btnCompileBank.addEventListener("click", handleSaveAndCompileBank);
 
-  // Copier / Coller un preset entre slots et banques
+  // Copier / Coller / Reset presets
   els.btnCopyPreset.addEventListener("click", handleCopyPreset);
   els.btnPastePreset.addEventListener("click", handlePastePreset);
 
   els.btnResetSlot.addEventListener("click", () => {
     const idx = state.activeSlot;
     if (!confirm(`Réinitialiser le preset P${idx} aux valeurs Factory Default ?`)) return;
-    flushPendingPatch();
-    if (state.connected) {
-      sendRawCommand(`RESET ${idx}`);
-    } else {
-      const factoryPresets = getFactoryPresetsCopy();
-      const bank = getSelectedBank();
-      state.presets[idx] = { ...factoryPresets[idx] };
-      state.dirtySlots[idx] = Boolean(bank && !bank.readonly);
-      localSynth.loadPreset(state.presets[idx]);
-      renderAll();
-      showToast(`Preset P${idx} réinitialisé`);
-    }
+    const factoryPresets = getFactoryPresetsCopy();
+    const bank = getSelectedBank();
+    state.presets[idx] = { ...factoryPresets[idx] };
+    state.dirtySlots[idx] = Boolean(bank && !bank.readonly);
+    localSynth.loadPreset(state.presets[idx]);
+    pushPresetToEsp32(idx);
+    renderAll();
+    showToast(`Preset P${idx} réinitialisé`);
   });
 
   els.btnResetAll.addEventListener("click", () => {
     if (!confirm("Réinitialiser les 8 presets aux valeurs Factory Default ?")) return;
-    flushPendingPatch();
-    if (state.connected) {
-      sendRawCommand("RESET_ALL");
-    } else {
-      const bank = getSelectedBank();
-      state.presets = getFactoryPresetsCopy();
-      state.dirtySlots.fill(Boolean(bank && !bank.readonly));
-      localSynth.loadPreset(state.presets[state.activeSlot]);
-      renderAll();
-      showToast("Les 8 presets ont été réinitialisés");
-    }
+    const bank = getSelectedBank();
+    state.presets = getFactoryPresetsCopy();
+    state.dirtySlots.fill(Boolean(bank && !bank.readonly));
+    localSynth.loadPreset(state.presets[state.activeSlot]);
+    pushPresetToEsp32(state.activeSlot);
+    renderAll();
+    showToast("Les 8 presets ont été réinitialisés");
   });
 
+  // Audio PC
   els.btnPcAudio.addEventListener("click", () => {
     setPcAudioEnabled(!state.pcAudioEnabled);
-    if (state.pcAudioEnabled) {
-      localSynth.ensureStarted();
-    }
+    if (state.pcAudioEnabled) localSynth.ensureStarted();
   });
 
-  els.dac8BitToggle.addEventListener("change", () => {
-    localSynth.setDac8Bit(els.dac8BitToggle.checked);
-  });
-
-  els.btnPanic.addEventListener("click", releaseAllNotes);
-
-  els.btnClearLog.addEventListener("click", () => {
-    els.serialLog.textContent = "";
-  });
-
-  // Nom du preset
+  // Nom & mode
   els.presetName.addEventListener("input", () => {
-    const clean = els.presetName.value.slice(0, 23);
-    scheduleFieldUpdate("name", clean || "Preset");
+    updateField("name", els.presetName.value.slice(0, 23) || "Preset");
   });
-
-  // Voix (Mono / Poly)
   bindSegmented(els.voiceModeGroup, "num_voices", (val) => {
     els.glideRow.classList.toggle("dimmed", val > 1);
   });
 
-  // Oscillateur 1
+  // Oscillateurs
   bindSegmented(els.osc1WaveGroup, "osc1_wave");
-  bindLinearSlider(
-    els.osc1Octave, "osc1_octave",
-    (v) => (v > 0 ? `+${v}` : `${v}`),
-    (s) => parseInt(s, 10)
-  );
+  bindLinearSlider(els.osc1Octave, "osc1_octave", (v) => (v > 0 ? `+${v}` : `${v}`), (s) => parseInt(s, 10));
   bindLinearSlider(els.osc1Level, "osc1_level", (v) => `${Math.round(v * 100)} %`);
 
-  // Oscillateur 2
   bindSegmented(els.osc2WaveGroup, "osc2_wave");
-  bindLinearSlider(
-    els.osc2Octave, "osc2_octave",
-    (v) => (v > 0 ? `+${v}` : `${v}`),
-    (s) => parseInt(s, 10)
-  );
-  bindLinearSlider(
-    els.osc2Detune, "osc2_detune_cents",
-    (v) => `${v > 0 ? "+" : ""}${v.toFixed(1)} cts`
-  );
+  bindLinearSlider(els.osc2Octave, "osc2_octave", (v) => (v > 0 ? `+${v}` : `${v}`), (s) => parseInt(s, 10));
+  bindLinearSlider(els.osc2Detune, "osc2_detune_cents", (v) => `${v > 0 ? "+" : ""}${v.toFixed(1)} cts`);
   bindLinearSlider(els.osc2Level, "osc2_level", (v) => `${Math.round(v * 100)} %`);
 
   // Mixeur & sortie
@@ -1543,24 +1339,22 @@ function bindEvents() {
   bindLinearSlider(els.glideMs, "glide_ms", (v) => `${Math.round(v)} ms`);
   bindLinearSlider(els.masterVolume, "master_volume", (v) => `${Math.round(v * 100)} %`);
 
-  // Enveloppe ADSR
+  // Enveloppe (Attack / Decay / Release)
   bindLogSlider(els.attackMs, "attack_ms", 1, 2000, (v) => `${Math.round(v)} ms`, true);
   bindLogSlider(els.decayMs, "decay_ms", 1, 2000, (v) => `${Math.round(v)} ms`, true);
-  bindLinearSlider(els.sustainLevel, "sustain_level", (v) => `${Math.round(v * 100)} %`);
   bindLogSlider(els.releaseMs, "release_ms", 1, 3000, (v) => `${Math.round(v)} ms`, true);
 
-  // Filtre SVF
+  // Filtre RC 1er ordre
   els.filterEnabled.addEventListener("change", () => {
     const enabled = els.filterEnabled.checked;
     els.filterControls.classList.toggle("dimmed", !enabled);
-    scheduleFieldUpdate("filter_enabled", enabled);
+    updateField("filter_enabled", enabled);
   });
   bindSegmented(els.filterTypeGroup, "filter_type");
   bindLogSlider(
     els.filterCutoff, "filter_cutoff_hz", 20, 12000,
     (v) => (v >= 1000 ? `${(v / 1000).toFixed(2)} kHz` : `${Math.round(v)} Hz`)
   );
-  bindLinearSlider(els.filterResonance, "filter_resonance", (v) => `${Math.round(v * 100)} %`);
   bindLinearSlider(els.filterContour, "filter_contour", (v) => `${Math.round(v * 100)} %`);
 
   // Modulation LFO
@@ -1573,15 +1367,15 @@ function bindEvents() {
   bindLinearSlider(els.tremRate, "trem_rate_hz", (v) => `${v.toFixed(1)} Hz`);
   bindLinearSlider(els.tremDepth, "trem_depth", (v) => `${Math.round(v * 100)} %`);
 
-  // Octave du clavier
+  // Octave
   els.octaveGroup.addEventListener("click", (ev) => {
     const btn = ev.target.closest("button");
     if (!btn) return;
     const oct = parseInt(btn.dataset.value, 10);
     state.octave = oct;
     localSynth.setOctave(oct);
+    sendSerialCmd(`OCTAVE ${oct}`);
     renderOctave();
-    sendRawCommand(`OCTAVE ${oct}`);
   });
 }
 
@@ -1589,23 +1383,17 @@ function bindEvents() {
 // INITIALISATION
 // ---------------------------------------------------------------------------
 async function init() {
-  if (!("serial" in navigator)) {
-    els.browserWarning.classList.remove("hidden");
-  }
   loadCopiedPresetFromStorage();
   buildPiano();
   bindEvents();
   localSynth.setOctave(state.octave);
   localSynth.loadPreset(state.presets[state.activeSlot]);
   setPcAudioEnabled(true);
-  updateConnectionUI();
   renderAll();
 
-  // Charge automatiquement les banques depuis banks/banks.json via server.py
   const banksRes = await apiRequest("/api/banks", "GET");
-  if (banksRes && banksRes.data && banksRes.data.ok && !state.connected) {
+  if (banksRes && banksRes.data && banksRes.data.ok) {
     applyBanksPayload(banksRes.data, banksRes.data.compiled_bank || banksRes.data.active_bank);
-    appendLog(`--- ${state.banks.length} banque(s) chargée(s) depuis banks/banks.json ---`);
   } else {
     renderBankBar();
   }

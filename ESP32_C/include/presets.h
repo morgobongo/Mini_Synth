@@ -3,7 +3,6 @@
 
 #include <stdbool.h>
 #include <stdint.h>
-#include "esp_err.h"
 #include "effects.h"
 
 #ifdef __cplusplus
@@ -35,18 +34,18 @@ typedef struct {
     float         osc2_detune_cents;// -50..+50 cents
     float         osc2_level;       // 0.0..1.0
 
-    // Sources additionnelles du mixeur
+    // Sources additionnelles
     float         noise_level;      // 0.0..1.0
     float         ring_mod_level;   // 0.0..1.0
 
     // Portamento et enveloppe ADSR
-    float         glide_ms;         // Temps de portamento en ms (mode mono)
+    float         glide_ms;
     float         attack_ms;
     float         decay_ms;
     float         sustain_level;    // 0.0..1.0
     float         release_ms;
 
-    // Filtre multimode
+    // Filtre RC simple
     bool          filter_enabled;
     filter_type_t filter_type;
     float         filter_cutoff_hz;
@@ -60,39 +59,18 @@ typedef struct {
     float         trem_rate_hz;
     float         trem_depth;       // 0.0..1.0
 
-    // Volume général de sortie
+    // Volume général
     float         master_volume;    // 0.0..1.0
 } preset_t;
 
-// Initialise la mémoire NVS et charge les presets sauvegardés (repli sur les valeurs d'usine).
-esp_err_t presets_init(void);
-
-// Retourne un pointeur vers le preset en RAM à l'index donné (modulo PRESETS_COUNT).
+// Retourne le preset actif en RAM à l'index donné (0..PRESETS_COUNT-1).
 const preset_t *presets_get(uint8_t index);
 
-// Copie de façon thread-safe le preset à l'index donné dans *out.
-void presets_get_copy(uint8_t index, preset_t *out);
+// Retourne un pointeur modifiable vers le preset en RAM (pour l'édition temps réel par USB).
+preset_t *presets_get_mutable(uint8_t index);
 
-// Retourne le nombre total de presets intégrés.
+// Retourne le nombre total de presets.
 uint8_t presets_count(void);
-
-// Met à jour un preset en RAM (avec bornage des paramètres) sans écrire en flash.
-void presets_set(uint8_t index, const preset_t *preset);
-
-// Sauvegarde un preset depuis la RAM vers la mémoire flash NVS.
-esp_err_t presets_save(uint8_t index);
-
-// Sauvegarde tous les presets depuis la RAM vers la mémoire flash NVS.
-esp_err_t presets_save_all(void);
-
-// Réinitialise un preset à sa valeur d'usine et supprime son entrée NVS.
-esp_err_t presets_reset(uint8_t index);
-
-// Réinitialise tous les presets aux valeurs d'usine et efface leurs entrées NVS.
-esp_err_t presets_reset_all(void);
-
-// Borne tous les paramètres d'un preset dans des plages valides.
-void presets_clamp(preset_t *preset);
 
 #ifdef __cplusplus
 }

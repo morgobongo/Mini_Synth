@@ -242,7 +242,7 @@
     },
     {
       "id": "bank_2",
-      "name": "Bank 2",
+      "name": "Bank 1",
       "readonly": false,
       "presets": [
         {

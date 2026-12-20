@@ -10,7 +10,7 @@ extern "C" {
 #endif
 
 // Initialise la pile BLE NimBLE et démarre la publicité du service BLE-MIDI.
-// Doit être appelé après nvs_flash_init() (ex. après presets_init()).
+// Doit être appelé après nvs_flash_init().
 esp_err_t ble_midi_init(const char *device_name);
 
 // Retourne true si un hôte (ex. macOS / Logic Pro) est connecté et abonné aux notifications MIDI.

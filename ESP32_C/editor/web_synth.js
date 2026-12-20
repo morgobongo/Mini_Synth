@@ -4,8 +4,6 @@
 // MOTEUR DSP WEB AUDIO (portage 1:1 de src/synth_engine.c et src/effects.c)
 // ---------------------------------------------------------------------------
 const TWO_PI = 6.28318530718;
-const PI = 3.14159265359;
-const SINE_LUT_N = 256;
 const SYNTH_MAX_VOICES = 4;
 const SYNTH_NUM_KEYS = 17;
 const BLOCK_SIZE = 128;
@@ -15,11 +13,6 @@ const ENV_ATTACK = 1;
 const ENV_DECAY = 2;
 const ENV_SUSTAIN = 3;
 const ENV_RELEASE = 4;
-
-const SINE_LUT = new Float32Array(SINE_LUT_N + 1);
-for (let i = 0; i <= SINE_LUT_N; i++) {
-  SINE_LUT[i] = Math.sin((i / SINE_LUT_N) * TWO_PI);
-}
 
 function clamp(v, lo, hi) {
   if (v < lo) return lo;
@@ -33,49 +26,18 @@ function keyToFreqHz(key, octave) {
   return 440.0 * Math.pow(2.0, (midiNote - 69) / 12.0);
 }
 
-// Résidu PolyBLEP identique au firmware C
-function polyBlep(t, dt) {
-  if (dt <= 0.0) return 0.0;
-  if (t < dt) {
-    const x = t / dt;
-    return x + x - x * x - 1.0;
-  }
-  if (t > 1.0 - dt) {
-    const x = (t - 1.0) / dt;
-    return x * x + x + x + 1.0;
-  }
-  return 0.0;
-}
-
-function oscSample(wave, phase, dt) {
+// Formes d'onde directes (identiques à src/synth_engine.c)
+function oscSample(wave, phase) {
   switch (wave) {
-    case 0: {
-      // WAVE_SQUARE
-      let y = phase < 0.5 ? 1.0 : -1.0;
-      y += polyBlep(phase, dt);
-      let shifted = phase + 0.5;
-      if (shifted >= 1.0) shifted -= 1.0;
-      y -= polyBlep(shifted, dt);
-      return y;
-    }
-    case 1: {
-      // WAVE_SAW
-      let y = 2.0 * phase - 1.0;
-      y -= polyBlep(phase, dt);
-      return y;
-    }
-    case 3: {
-      // WAVE_TRIANGLE
+    case 0:
+      return phase < 0.5 ? 1.0 : -1.0;
+    case 1:
+      return 2.0 * phase - 1.0;
+    case 3:
       return 1.0 - 4.0 * Math.abs(phase - 0.5);
-    }
     case 2:
-    default: {
-      // WAVE_SINE (LUT 256 points)
-      const idxF = phase * SINE_LUT_N;
-      const idx = idxF | 0;
-      const frac = idxF - idx;
-      return SINE_LUT[idx] + frac * (SINE_LUT[idx + 1] - SINE_LUT[idx]);
-    }
+    default:
+      return Math.sin(phase * TWO_PI);
   }
 }
 
@@ -94,13 +56,10 @@ class WebSynthDSP {
     for (let i = 0; i < SYNTH_MAX_VOICES; i++) {
       this.voices.push(this._createVoice());
     }
-    this.voiceAgeCounter = 0;
-    this.monoStack = [];
-
-    this.noiseLfsr = 0xace1;
+    this.nextVoice = 0;
     this.lastEnvPeak = 0.0;
 
-    // État des effets (LFO + filtre SVF)
+    // État des effets (LFO + filtre RC 1er ordre)
     this.fx = {
       modType: 0,
       vibPhase: 0.0,
@@ -115,24 +74,18 @@ class WebSynthDSP {
       filterEnabled: false,
       filterType: 0,
       filterCutoffHz: 8000.0,
-      filterResonance: 0.0,
       filterContour: 0.0,
-      svfG: 0.0,
-      svfK: 2.0,
-      svfA1: 1.0,
-      svfA2: 0.0,
-      svfA3: 0.0,
-      ic1eq: 0.0,
-      ic2eq: 0.0,
+      alpha: 0.5,
+      prevLow: 0.0,
+      prevLow2: 0.0,
     };
-    this._svfUpdateCoeffs(0, 8000.0, 0.0);
+    this._filterUpdateAlpha(0, 8000.0);
   }
 
   _createVoice() {
     return {
       gate: false,
       key: -1,
-      age: 0,
       currentFreq: 440.0,
       targetFreq: 440.0,
       osc1Phase: 0.0,
@@ -146,56 +99,26 @@ class WebSynthDSP {
     };
   }
 
-  _nextWhiteNoise() {
-    let x = this.noiseLfsr;
-    if (x & 1) {
-      x = ((x >>> 1) ^ 0xb400) & 0xffff;
-    } else {
-      x = (x >>> 1) & 0xffff;
-    }
-    this.noiseLfsr = x;
-    return (x & 0xff) * (1.0 / 127.5) - 1.0;
-  }
-
-  _svfUpdateCoeffs(type, cutoffHz, resonance) {
+  _filterUpdateAlpha(type, cutoffHz) {
     const fx = this.fx;
     const fc = clamp(cutoffHz, 20.0, this.sampleRate * 0.44);
-    fx.svfG = Math.tan((PI * fc) / this.sampleRate);
-    const res = clamp(resonance, 0.0, 1.0);
-    fx.svfK = 2.0 - res * 1.94;
-    fx.svfA1 = 1.0 / (1.0 + fx.svfG * (fx.svfG + fx.svfK));
-    fx.svfA2 = fx.svfG * fx.svfA1;
-    fx.svfA3 = fx.svfG * fx.svfA2;
+    const omega = TWO_PI * fc;
+    fx.alpha = omega / (omega + this.sampleRate);
     fx.filterType = type;
   }
 
-  _svfProcess(v0) {
+  _filterProcess(x) {
     const fx = this.fx;
-    let v1 = fx.svfA1 * fx.ic1eq + fx.svfA2 * (v0 - fx.ic2eq);
+    fx.prevLow += fx.alpha * (x - fx.prevLow);
 
-    // Saturation type Acid dans la boucle de résonance
-    if (fx.filterType === 3) {
-      v1 = v1 - v1 * v1 * v1 * 0.15;
+    if (fx.filterType === 2) {
+      return x - fx.prevLow;
     }
-
-    const v2 = fx.ic2eq + fx.svfA2 * fx.ic1eq + fx.svfA3 * (v0 - fx.ic2eq);
-    fx.ic1eq = 2.0 * v1 - fx.ic1eq;
-    fx.ic2eq = 2.0 * v2 - fx.ic2eq;
-
-    if (Math.abs(fx.ic1eq) < 1e-6) fx.ic1eq = 0.0;
-    if (Math.abs(fx.ic2eq) < 1e-6) fx.ic2eq = 0.0;
-
-    switch (fx.filterType) {
-      case 1:
-        return v1 * 2.0;
-      case 2:
-        return (v0 - fx.svfK * v1 - v2) * 1.2;
-      case 3:
-        return v2 * (1.0 + (1.0 - fx.svfK) * 0.45);
-      case 0:
-      default:
-        return v2 * (1.0 + (1.0 - fx.svfK) * 0.2);
+    if (fx.filterType === 1) {
+      fx.prevLow2 += fx.alpha * 0.25 * (fx.prevLow - fx.prevLow2);
+      return (fx.prevLow - fx.prevLow2) * 1.8;
     }
+    return fx.prevLow;
   }
 
   _effectsUpdateBlock(numSamples, envPeak) {
@@ -229,7 +152,7 @@ class WebSynthDSP {
         const sweep = clamp(envPeak, 0.0, 1.0) * (6000.0 - cutoff) * fx.filterContour;
         if (sweep > 0.0) cutoff += sweep;
       }
-      this._svfUpdateCoeffs(fx.filterType, cutoff, fx.filterResonance);
+      this._filterUpdateAlpha(fx.filterType, cutoff);
     }
   }
 
@@ -278,10 +201,13 @@ class WebSynthDSP {
     return v.envLevel;
   }
 
-  applyPreset(preset, resetVoices) {
+  applyPreset(preset, resetExtraVoices = true) {
     if (!preset) return;
-    const prevVoices = this.preset ? this.preset.num_voices : preset.num_voices;
-    this.preset = { ...preset };
+    if (!this.preset) {
+      this.preset = { ...preset };
+    } else {
+      Object.assign(this.preset, preset);
+    }
     const p = this.preset;
 
     this.osc1Mult = Math.pow(2.0, p.osc1_octave);
@@ -305,16 +231,12 @@ class WebSynthDSP {
       );
     }
 
-    if (resetVoices) {
-      this.monoStack.length = 0;
-    }
-    if (p.num_voices <= 1 && (resetVoices || prevVoices > 1)) {
+    if (resetExtraVoices && p.num_voices <= 1) {
       for (let i = 1; i < SYNTH_MAX_VOICES; i++) {
         this.voices[i].gate = false;
         this.voices[i].key = -1;
-        if (this.voices[i].envState !== ENV_IDLE) {
-          this.voices[i].envState = ENV_RELEASE;
-        }
+        this.voices[i].envState = ENV_IDLE;
+        this.voices[i].envLevel = 0.0;
       }
     }
 
@@ -328,9 +250,8 @@ class WebSynthDSP {
     fx.filterEnabled = Boolean(p.filter_enabled);
     fx.filterType = p.filter_type;
     fx.filterCutoffHz = clamp(p.filter_cutoff_hz, 20.0, this.sampleRate * 0.44);
-    fx.filterResonance = clamp(p.filter_resonance, 0.0, 1.0);
     fx.filterContour = clamp(p.filter_contour, 0.0, 1.0);
-    this._svfUpdateCoeffs(fx.filterType, fx.filterCutoffHz, fx.filterResonance);
+    this._filterUpdateAlpha(fx.filterType, fx.filterCutoffHz);
   }
 
   setOctave(octave) {
@@ -349,29 +270,24 @@ class WebSynthDSP {
     if (!this.preset || key < 0 || key >= SYNTH_NUM_KEYS) return;
     const freq = keyToFreqHz(key, this.octave);
 
+    // Mode monophonique : utilise toujours la voix 0
     if (this.preset.num_voices <= 1) {
-      const wasHeld = this.monoStack.length > 0;
-      this.monoStack = this.monoStack.filter((k) => k !== key);
-      this.monoStack.push(key);
-
       const v = this.voices[0];
+      const alreadyPlaying = v.gate;
       v.key = key;
       v.gate = true;
       v.targetFreq = freq;
 
-      if (!wasHeld && v.envState === ENV_IDLE) {
+      if (!alreadyPlaying || this.preset.glide_ms <= 0.5) {
         v.currentFreq = freq;
+      }
+      if (!alreadyPlaying) {
         v.envState = ENV_ATTACK;
-      } else if (!wasHeld) {
-        if (this.preset.glide_ms <= 0.5) v.currentFreq = freq;
-        v.envState = ENV_ATTACK;
-      } else if (this.preset.glide_ms <= 0.5) {
-        v.currentFreq = freq;
       }
       return;
     }
 
-    // Mode polyphonique 4 voix
+    // Mode polyphonique 4 voix : réutilise la touche, sinon voix libre, sinon rotation
     let slot = -1;
     for (let i = 0; i < SYNTH_MAX_VOICES; i++) {
       if (this.voices[i].key === key && this.voices[i].envState !== ENV_IDLE) {
@@ -388,56 +304,23 @@ class WebSynthDSP {
       }
     }
     if (slot < 0) {
-      let minLevel = 2.0;
-      for (let i = 0; i < SYNTH_MAX_VOICES; i++) {
-        if (this.voices[i].envState === ENV_RELEASE && this.voices[i].envLevel < minLevel) {
-          minLevel = this.voices[i].envLevel;
-          slot = i;
-        }
-      }
-    }
-    if (slot < 0) {
-      let oldest = Infinity;
-      for (let i = 0; i < SYNTH_MAX_VOICES; i++) {
-        if (this.voices[i].age < oldest) {
-          oldest = this.voices[i].age;
-          slot = i;
-        }
-      }
+      slot = this.nextVoice;
+      this.nextVoice = (this.nextVoice + 1) % SYNTH_MAX_VOICES;
     }
 
-    if (slot >= 0) {
-      const v = this.voices[slot];
-      v.key = key;
-      v.gate = true;
-      v.age = ++this.voiceAgeCounter;
-      v.currentFreq = freq;
-      v.targetFreq = freq;
-      v.envState = ENV_ATTACK;
-    }
+    const v = this.voices[slot];
+    v.key = key;
+    v.gate = true;
+    v.currentFreq = freq;
+    v.targetFreq = freq;
+    v.envState = ENV_ATTACK;
   }
 
   noteOff(key) {
     if (!this.preset || key < 0 || key >= SYNTH_NUM_KEYS) return;
 
-    if (this.preset.num_voices <= 1) {
-      this.monoStack = this.monoStack.filter((k) => k !== key);
-      const v = this.voices[0];
-
-      if (this.monoStack.length > 0) {
-        const prevKey = this.monoStack[this.monoStack.length - 1];
-        const freq = keyToFreqHz(prevKey, this.octave);
-        v.key = prevKey;
-        v.targetFreq = freq;
-        if (this.preset.glide_ms <= 0.5) v.currentFreq = freq;
-      } else {
-        v.gate = false;
-        if (v.envState !== ENV_IDLE) v.envState = ENV_RELEASE;
-      }
-      return;
-    }
-
-    for (let i = 0; i < SYNTH_MAX_VOICES; i++) {
+    const maxVoices = this.preset.num_voices <= 1 ? 1 : SYNTH_MAX_VOICES;
+    for (let i = 0; i < maxVoices; i++) {
       const v = this.voices[i];
       if (v.gate && v.key === key) {
         v.gate = false;
@@ -447,7 +330,6 @@ class WebSynthDSP {
   }
 
   allNotesOff() {
-    this.monoStack.length = 0;
     for (let i = 0; i < SYNTH_MAX_VOICES; i++) {
       this.voices[i].gate = false;
       if (this.voices[i].envState !== ENV_IDLE) {
@@ -463,7 +345,6 @@ class WebSynthDSP {
       return;
     }
 
-    // Traite par sous-blocs de 128 échantillons pour correspondre au cadencement ESP32
     let offset = 0;
     while (offset < total) {
       const n = Math.min(BLOCK_SIZE, total - offset);
@@ -475,7 +356,7 @@ class WebSynthDSP {
   _renderBlock(out, offset, numSamples) {
     const p = this.preset;
     const invSr = 1.0 / this.sampleRate;
-    const polyHeadroom = p.num_voices > 1 ? 0.45 : 0.85;
+    const headroom = p.num_voices > 1 ? 0.45 : 0.85;
     const useOsc2 = p.osc2_level > 0.001 || p.ring_mod_level > 0.001;
     const useRing = p.ring_mod_level > 0.001;
     const useNoise = p.noise_level > 0.001;
@@ -503,17 +384,15 @@ class WebSynthDSP {
           v.currentFreq = v.targetFreq;
         }
 
-        const dt1 = clamp(v.currentFreq * f1Scale * invSr, 0.0, 0.45);
-        const s1 = oscSample(p.osc1_wave, v.osc1Phase, dt1);
-        v.osc1Phase += dt1;
+        const s1 = oscSample(p.osc1_wave, v.osc1Phase);
+        v.osc1Phase += clamp(v.currentFreq * f1Scale * invSr, 0.0, 0.45);
         if (v.osc1Phase >= 1.0) v.osc1Phase -= 1.0;
 
         let voiceSig = s1 * p.osc1_level;
 
         if (useOsc2) {
-          const dt2 = clamp(v.currentFreq * f2Scale * invSr, 0.0, 0.45);
-          const s2 = oscSample(p.osc2_wave, v.osc2Phase, dt2);
-          v.osc2Phase += dt2;
+          const s2 = oscSample(p.osc2_wave, v.osc2Phase);
+          v.osc2Phase += clamp(v.currentFreq * f2Scale * invSr, 0.0, 0.45);
           if (v.osc2Phase >= 1.0) v.osc2Phase -= 1.0;
 
           voiceSig += s2 * p.osc2_level;
@@ -523,7 +402,7 @@ class WebSynthDSP {
         }
 
         if (useNoise) {
-          voiceSig += this._nextWhiteNoise() * p.noise_level;
+          voiceSig += (Math.random() * 2.0 - 1.0) * p.noise_level;
         }
 
         const env = this._adsrNext(v);
@@ -532,22 +411,14 @@ class WebSynthDSP {
         mix += voiceSig * env;
       }
 
-      mix *= polyHeadroom;
+      mix *= headroom;
       mix *= tremGain;
       if (filterOn) {
-        mix = this._svfProcess(mix);
+        mix = this._filterProcess(mix);
       }
       mix *= p.master_volume;
-
-      // Limiteur doux identique au firmware ESP32
-      if (mix > 0.85) {
-        mix = 0.85 + (mix - 0.85) * 0.25;
-      } else if (mix < -0.85) {
-        mix = -0.85 + (mix + 0.85) * 0.25;
-      }
       mix = clamp(mix, -1.0, 1.0);
 
-      // Quantifie en 8 bits si l'émulation DAC ESP32 est activée
       if (this.dac8BitEmulation) {
         const dacVal = clamp((128 + mix * 127.0) | 0, 0, 255);
         out[offset + i] = (dacVal - 128) / 127.0;
@@ -561,7 +432,7 @@ class WebSynthDSP {
 }
 
 // ---------------------------------------------------------------------------
-// CONTRÔLEUR AUDIO NAVIGATEUR (fonctionne en file:// et http://localhost)
+// CONTRÔLEUR AUDIO NAVIGATEUR
 // ---------------------------------------------------------------------------
 class LocalWebAudioSynth {
   constructor() {
@@ -581,12 +452,8 @@ class LocalWebAudioSynth {
       const AudioCtx = window.AudioContext || window.webkitAudioContext;
       if (!AudioCtx) return;
 
-      // Tente 32 kHz (fréquence native ESP32), sinon utilise la fréquence système
-      try {
-        this.ctx = new AudioCtx({ sampleRate: 32000, latencyHint: "interactive" });
-      } catch (_err) {
-        this.ctx = new AudioCtx({ latencyHint: "interactive" });
-      }
+      // Utilise la fréquence native du système (44,1/48 kHz) pour éviter le rééchantillonnage logiciel
+      this.ctx = new AudioCtx({ latencyHint: "interactive" });
 
       this.dsp = new WebSynthDSP(this.ctx.sampleRate);
       this.dsp.dac8BitEmulation = this.dac8Bit;
@@ -595,8 +462,8 @@ class LocalWebAudioSynth {
         this.dsp.applyPreset(this.pendingPreset, true);
       }
 
-      // ScriptProcessorNode (512 éch.) fonctionne de façon fiable en file:// comme en localhost
-      this.node = this.ctx.createScriptProcessor(512, 0, 1);
+      // Tampon 1024 échantillons (~21 ms à 48 kHz) pour une lecture fluide sans craquement
+      this.node = this.ctx.createScriptProcessor(1024, 0, 1);
       this.node.onaudioprocess = (ev) => {
         const out = ev.outputBuffer.getChannelData(0);
         if (!this.enabled || !this.dsp) {

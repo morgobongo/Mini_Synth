@@ -29,14 +29,10 @@ typedef struct {
 
 typedef struct {
     filter_type_t type;
-    float g;
-    float k;
-    float a1;
-    float a2;
-    float a3;
-    float ic1eq;
-    float ic2eq;
-} svf_filter_t;
+    float alpha;        // Coefficient de lissage RC [0.0..1.0]
+    float prev_low;     // Dernière sortie passe-bas
+    float prev_low2;    // Deuxième étage passe-bas (pour le passe-bande)
+} simple_filter_t;
 
 typedef struct {
     float sample_rate;
@@ -45,27 +41,27 @@ typedef struct {
     mod_type_t mod_type;
     lfo_t vibrato_lfo;
     lfo_t tremolo_lfo;
-    float vibrato_depth_semitones;  // Écart de hauteur max en demi-tons (ex. 0.0..1.0)
-    float tremolo_depth;            // Profondeur de modulation d'amplitude (0.0..1.0)
+    float vibrato_depth_semitones;  // Écart de hauteur max en demi-tons
+    float tremolo_depth;            // Profondeur d'amplitude (0.0..1.0)
 
     // Valeurs de modulation mises en cache par bloc
     float osc1_pitch_mult;
     float osc2_pitch_mult;
     float tremolo_gain;
 
-    // Filtre à variables d'état (SVF) multimode optionnel
+    // Filtre RC 1er ordre optionnel
     bool filter_enabled;
     filter_type_t filter_type;
     float filter_cutoff_hz;
-    float filter_resonance;         // 0.0..1.0
-    float filter_contour;           // Quantité de balayage par l'enveloppe (0.0..1.0)
-    svf_filter_t svf;
+    float filter_resonance;         // Conservé pour compatibilité des presets
+    float filter_contour;           // Balayage de coupure par l'enveloppe (0.0..1.0)
+    simple_filter_t filter;
 } effects_t;
 
 // Initialise le module d'effets pour une fréquence d'échantillonnage donnée.
 void effects_init(effects_t *fx, float sample_rate);
 
-// Réinitialise les phases des LFO et l'état du filtre (lors d'un changement de preset).
+// Réinitialise les phases des LFO et la mémoire du filtre.
 void effects_reset(effects_t *fx);
 
 // Configure les paramètres de vibrato, chorus et trémolo.
@@ -76,7 +72,7 @@ void effects_set_modulation(effects_t *fx,
                             float trem_rate_hz,
                             float trem_depth);
 
-// Configure le filtre SVF multimode.
+// Configure le filtre RC simple.
 void effects_set_filter(effects_t *fx,
                         bool enabled,
                         filter_type_t type,
@@ -84,8 +80,7 @@ void effects_set_filter(effects_t *fx,
                         float resonance,
                         float contour);
 
-// Fait avancer les LFO et met à jour les coefficients du filtre une fois par bloc audio.
-// env_peak : pic d'enveloppe [0.0..1.0] des voix actives (pour le contour du filtre).
+// Fait avancer les LFO et met à jour le filtre une fois par bloc audio.
 void effects_update_block(effects_t *fx, uint32_t num_samples, float env_peak);
 
 // Multiplicateur de hauteur à appliquer à l'oscillateur 1 pour le bloc courant.
@@ -100,7 +95,7 @@ static inline float effects_get_osc2_pitch_mult(const effects_t *fx)
     return fx->osc2_pitch_mult;
 }
 
-// Applique les effets post-mixage (trémolo + filtre SVF optionnel) sur un échantillon [-1.0..1.0].
+// Applique le trémolo et le filtre simple sur un échantillon [-1.0..1.0].
 float effects_process_sample(effects_t *fx, float sample);
 
 #ifdef __cplusplus

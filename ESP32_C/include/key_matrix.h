@@ -13,37 +13,26 @@ extern "C" {
 #define KEY_MATRIX_COLS         5
 #define KEY_MATRIX_NUM_KEYS     17
 
-// Durée d'anti-rebond en microsecondes (10 ms)
-#define KEY_MATRIX_DEBOUNCE_US  10000
-
-// Masque couvrant les 17 touches valides (bits 0..16)
-#define KEY_MATRIX_ALL_MASK     ((1UL << KEY_MATRIX_NUM_KEYS) - 1UL)
+// Nombre de lectures identiques consécutives pour valider une touche (2 x 5 ms = 10 ms)
+#define KEY_DEBOUNCE_SCANS      2
 
 typedef struct {
-    uint32_t stable_mask;                         // État stable des touches après anti-rebond (bit k = touche k)
-    uint32_t prev_stable_mask;                    // État stable du balayage précédent (détection de fronts)
-    uint32_t last_raw_mask;                       // Dernière lecture brute après anti-ghosting
-    int64_t  last_change_us[KEY_MATRIX_NUM_KEYS]; // Horodatage de la dernière transition brute par touche
+    bool    pressed[KEY_MATRIX_NUM_KEYS];      // État stable actuel de chaque touche
+    bool    prev_pressed[KEY_MATRIX_NUM_KEYS]; // État au balayage précédent
+    uint8_t change_count[KEY_MATRIX_NUM_KEYS]; // Compteur simple d'anti-rebond
 } key_matrix_t;
 
-// Initialise les GPIO et remet l'état de la matrice à zéro.
-// Lignes en entrée avec pull-up interne ; colonnes en drain ouvert au repos (Hi-Z).
+// Initialise les GPIO de la matrice clavier (lignes en entrée pull-up, colonnes en drain ouvert).
 esp_err_t key_matrix_init(key_matrix_t *matrix);
 
-// Balaie la matrice 4x5 avec anti-ghosting et anti-rebond par touche (appeler toutes les 2 à 5 ms).
+// Balaie la matrice 4x5 et met à jour l'état des 17 touches.
 void key_matrix_scan(key_matrix_t *matrix);
 
-// Retourne le masque de toutes les touches actuellement enfoncées (bits 0..16).
-uint32_t key_matrix_get_mask(const key_matrix_t *matrix);
+// Retourne true si la touche vient d'être enfoncée.
+bool key_matrix_just_pressed(const key_matrix_t *matrix, uint8_t key);
 
-// Retourne le masque des touches nouvellement enfoncées lors du dernier balayage.
-uint32_t key_matrix_get_just_pressed(const key_matrix_t *matrix);
-
-// Retourne le masque des touches nouvellement relâchées lors du dernier balayage.
-uint32_t key_matrix_get_just_released(const key_matrix_t *matrix);
-
-// Retourne true si la touche spécifiée (0..16) est actuellement enfoncée.
-bool key_matrix_is_pressed(const key_matrix_t *matrix, uint8_t key);
+// Retourne true si la touche vient d'être relâchée.
+bool key_matrix_just_released(const key_matrix_t *matrix, uint8_t key);
 
 #ifdef __cplusplus
 }

@@ -12,20 +12,18 @@ Le firmware sépare strictement la lecture des entrées matérielles de la synth
 +----------------------------------+         Queue FreeRTOS         +-----------------------------------+
 | CŒUR 0 — control_task (prio 3)   |     (64 événements synth_t)    | CŒUR 1 — audio_task (prio 5)      |
 |                                  | -----------------------------> |                                   |
-| - key_matrix_scan() (tous 5 ms)  |  NOTE_ON / NOTE_OFF            | - Vidage non bloquant de la file  |
-|   Matrice 4x5, anti-ghosting,    |  SET_PRESET / UPDATE_PRESET    | - synth_engine_render_u8()        |
-|   anti-rebond 10 ms              |  SET_OCTAVE / ALL_NOTES_OFF    |   (blocs de 128 échantillons)     |
+| - key_matrix_scan() (tous 5 ms)  |  EV_NOTE_ON / EV_NOTE_OFF      | - Vidage non bloquant de la file  |
+|   Matrice 4x5, tableaux bool[]   |  EV_SET_PRESET / EV_SET_OCTAVE | - synth_engine_render_u8()        |
+|   anti-rebond par compteur       |  EV_ALL_NOTES_OFF              |   (blocs de 128 échantillons)     |
 | - buttons_update()               |                                | - audio_out_write_u8()            |
 |   Mode, Octave, combo 2 s        |                                |   DMA continu -> DAC1 (GPIO 25)   |
-| - serial_ctrl_poll()             |                                |                                   |
-|   Protocole USB 115200 + NVS     |                                |                                   |
 | - ble_midi (NimBLE sur Cœur 0)   |                                |                                   |
-|   Clavier BLE-MIDI (Logic Pro)   |                                |                                   |
+|   Clavier BLE-MIDI               |                                |                                   |
 +----------------------------------+                                +-----------------------------------+
 ```
 
-- **Cœur 0 (`control_task`)** : balaie la matrice clavier, les boutons et les commandes série USB toutes les 5 ms (grâce au tick FreeRTOS réglé à 1000 Hz dans `sdkconfig.defaults`), gère la sauvegarde NVS des presets, puis pousse des événements légers (`synth_event_t`) dans une file sans verrouiller le moteur audio.
-- **Cœur 1 (`audio_task`)** : consomme les événements en attente au début de chaque bloc (y compris les mises à jour à chaud `UPDATE_PRESET` sans couper les notes tenues), génère 128 échantillons PCM 8 bits non signés et les envoie au pilote DMA du DAC. L'écriture DMA est bloquante et cadence naturellement la boucle audio.
+- **Cœur 0 (`control_task`)** : balaie la matrice clavier et les boutons toutes les 5 ms (tick FreeRTOS à 1000 Hz dans `sdkconfig.defaults`), gère le mode BLE-MIDI et pousse les événements (`synth_event_t`) dans la file vers le moteur audio.
+- **Cœur 1 (`audio_task`)** : lit les événements en attente au début de chaque bloc, génère 128 échantillons PCM 8 bits non signés et les envoie au pilote DMA du DAC. L'écriture DMA est bloquante et cadence naturellement la boucle audio.
 
 ---
 
@@ -38,33 +36,31 @@ ESP32_C/
 ├── sdkconfig.defaults       # Tick 1000 Hz, flash 4 Mo / partition 1,5 Mo et BLE NimBLE (Cœur 0)
 ├── include/
 │   ├── hardware_pins.h      # Affectation centralisée des GPIO
-│   ├── key_matrix.h         # API de la matrice clavier 4x5 (17 touches)
-│   ├── buttons.h            # API des boutons Mode / Octave + combo 2 s
-│   ├── presets.h            # Structure preset_t, RAM thread-safe et stockage NVS
-│   ├── serial_ctrl.h        # Protocole série USB JSON pour l'éditeur temps réel
-│   ├── ble_midi.h           # API Bluetooth Low Energy MIDI (NimBLE, Apple BLE-MIDI 1.0)
-│   ├── synth_engine.h       # Moteur de synthèse mono/poly, oscillateurs, ADSR
-│   ├── effects.h            # LFO (vibrato, chorus, trémolo) et filtre SVF
+│   ├── key_matrix.h         # Matrice clavier 4x5 (tableaux bool[] + compteur anti-rebond)
+│   ├── buttons.h            # Boutons Mode / Octave + combo 2 s (compteurs simples)
+│   ├── presets.h            # Structure preset_t et accès aux 8 presets compilés
+│   ├── ble_midi.h           # API Bluetooth Low Energy MIDI (NimBLE, BLE-MIDI 1.0)
+│   ├── synth_engine.h       # Moteur de synthèse mono/poly, oscillateurs directs, ADSR
+│   ├── effects.h            # LFO (vibrato, chorus, trémolo) et filtre RC 1er ordre
 │   └── audio_out.h          # Sortie DAC DMA continu (32 kHz, 8 bits)
 ├── src/
 │   ├── CMakeLists.txt       # Enregistrement des sources du composant principal
-│   ├── main.c               # Initialisation NVS + BLE, tâches bicœur et file d'événements
-│   ├── key_matrix.c         # Balayage drain ouvert, anti-ghosting et anti-rebond
-│   ├── buttons.c            # Anti-rebond 30 ms et détection de maintien combiné
-│   ├── presets.c            # 8 presets d'usine (FACTORY_PRESETS) + persistance NVS
-│   ├── serial_ctrl.c        # Réception UART0 non bloquante et réponses @SYNTH:{...}
-│   ├── ble_midi.c           # Serveur GATT BLE-MIDI NimBLE (UUID Apple/MMA, faible latence)
-│   ├── synth_engine.c       # Rendu temps réel (PolyBLEP, LUT sinus, LFSR, limiteur)
-│   ├── effects.c            # Calcul par bloc des LFO et filtrage SVF échantillon par échantillon
-│   └── audio_out.c          # Pilote DAC continu (ESP-IDF v5+) avec repli I2S DAC (v4.x)
+│   ├── main.c               # Initialisation BLE, tâches bicœur et file d'événements
+│   ├── key_matrix.c         # Balayage drain ouvert et anti-rebond par compteur
+│   ├── buttons.c            # Anti-rebond 30 ms et maintien combiné 2 s
+│   ├── presets.c            # Table statique des 8 presets de la banque active
+│   ├── ble_midi.c           # Serveur GATT BLE-MIDI NimBLE (UUID MMA, faible latence)
+│   ├── synth_engine.c       # Rendu temps réel (formes d'onde directes, rand(), ADSR)
+│   ├── effects.c            # Calcul par bloc des LFO et filtre RC simple
+│   └── audio_out.c          # Pilote DAC DMA continu ESP-IDF v5+
 ├── banks/
 │   └── banks.json           # Banques de 8 presets côté PC (Factory Default + banques perso)
 └── editor/
     ├── server.py            # Serveur local Python (gère banks.json et écrit la banque active dans src/presets.c)
-    ├── index.html           # Interface web locale (sélecteur de banque + Web Serial + Web Audio)
+    ├── index.html           # Interface web locale (sélecteur de banque + Web Audio)
     ├── styles.css           # Thème studio sombre et clavier virtuel
-    ├── web_synth.js         # Portage 1:1 du moteur DSP (PolyBLEP, SVF, LFO, DAC 8-bit) en Web Audio
-    └── app.js               # Gestion des banques, communication USB temps réel et ADSR SVG
+    ├── web_synth.js         # Moteur DSP Web Audio pour travailler les sons sur PC
+    └── app.js               # Gestion des banques, drag & drop, copier/coller et ADSR SVG
 ```
 
 ---
@@ -73,19 +69,19 @@ ESP32_C/
 
 Pour chaque bloc de 128 échantillons :
 
-1. **Modulation et filtre (une fois par bloc)** — `effects_update_block()` fait avancer les LFO (vibrato, chorus ou trémolo) et recalcule les coefficients du filtre à variables d'état (SVF) selon le pic d'enveloppe du bloc précédent (`filter_contour`).
+1. **Modulation et filtre (une fois par bloc)** — `effects_update_block()` fait avancer les LFO (vibrato, chorus ou trémolo) et calcule le coefficient $\alpha$ du filtre RC 1er ordre selon le pic d'enveloppe (`filter_contour`).
 2. **Allocation des voix** :
-   - **Mode monophonique (`num_voices = 1`)** : pile de priorité à la dernière note (`mono_stack`) avec portamento exponentiel (`glide_ms`) et gestion du legato.
-   - **Mode polyphonique (`num_voices = 4`)** : allocation sur 4 voix avec réutilisation de touche active, sélection de voix libre, puis vol de voix (voix en relâchement la plus faible, sinon voix active la plus ancienne).
+   - **Mode monophonique (`num_voices = 1`)** : utilise directement la voix 0 avec portamento exponentiel (`glide_ms`).
+   - **Mode polyphonique (`num_voices = 4`)** : réutilise une voix déjà active sur la touche, sinon prend la première voix libre, sinon remplace la voix suivante en rotation (`next_voice`).
 3. **Génération par voix** :
-   - **Oscillateur 1 & 2** : formes d'onde carrée et dent de scie anti-repliement (**PolyBLEP**), triangle, et sinus via table de correspondance (**LUT 256 points** avec interpolation linéaire). L'oscillateur 2 supporte un décalage d'octave et un désaccordage en cents.
-   - **Sources additionnelles** : modulation en anneau (`osc1 * osc2`) et bruit blanc généré par registre à décalage (**LFSR 16 bits**).
+   - **Oscillateur 1 & 2** : formes d'onde directes (carrée, dent de scie, triangle, sinus via `sinf()`). L'oscillateur 2 supporte un décalage d'octave et un désaccordage en cents.
+   - **Sources additionnelles** : modulation en anneau (`osc1 * osc2`) et bruit blanc (`rand()`).
    - **Enveloppe ADSR** : attaque, déclin, maintien et relâchement indépendants par voix.
 4. **Mixage et post-traitement** :
    - Sommation des voix avec marge de dynamique (`0.85` en mono, `0.45` en poly).
-   - Application du trémolo et du filtre SVF multimode (`LOWPASS`, `BANDPASS`, `HIGHPASS`, `ACID` avec saturation douce dans la boucle de résonance).
-   - Volume général (`master_volume`), limiteur doux au-delà de `±0.85` et quantification en **PCM 8 bits non signé `[0..255]`** centré à `128`.
-5. **Sortie matérielle** — `audio_out_write_u8()` transfère le bloc vers le DAC1 interne (GPIO 25) via DMA continu (`dac_continuous` sur ESP-IDF v5+, ou I2S DAC intégré sur ESP-IDF v4.x).
+   - Application du trémolo et du filtre RC 1er ordre (`LOWPASS`, `HIGHPASS`, `BANDPASS`).
+   - Volume général (`master_volume`), bornage `[-1.0..1.0]` et conversion en **PCM 8 bits non signé `[0..255]`** centré à `128`.
+5. **Sortie matérielle** — `audio_out_write_u8()` transfère le bloc vers le DAC1 interne (GPIO 25) via DMA continu (`dac_continuous`, ESP-IDF v5+).
 
 ---
 
@@ -102,7 +98,7 @@ Pour chaque bloc de 128 échantillons :
 
 ### Cartographie de la matrice clavier (4×5, 17 touches)
 
-La matrice étant câblée **sans diodes**, `key_matrix.c` applique un filtre **anti-ghosting** (suppression d'un 4e coin complétant un rectangle avec au moins 2 touches déjà stables) et un **anti-rebond de 10 ms** par touche.
+La matrice 4×5 est lue colonne par colonne avec un anti-rebond simple par compteur (2 lectures identiques consécutives = 10 ms).
 
 | | Col 0 | Col 1 | Col 2 | Col 3 | Col 4 |
 | :--- | :---: | :---: | :---: | :---: | :---: |
@@ -174,9 +170,9 @@ Une fois connecté, maintiens **Mode + Octave pendant 2 secondes** sur le synth�
 
 ---
 
-## Éditeur temps réel (Web Audio + Web Serial) et sauvegarde des presets
+## Éditeur de banques et presets (Web Audio + serveur local)
 
-Le dossier `editor/` fournit une interface graphique locale fonctionnant **même sans ESP32 branché** grâce à un portage 1:1 du moteur DSP en Web Audio (`editor/web_synth.js`), et en connexion USB directe dans **Chrome** ou **Edge** via la **Web Serial API** (aucune dépendance à installer).
+Le dossier `editor/` fournit une interface graphique locale fonctionnant dans **n'importe quel navigateur** (Safari, Chrome, Edge, Firefox) sans dépendance à installer, grâce à un portage 1:1 du moteur DSP en Web Audio (`editor/web_synth.js`).
 
 ### Gestion des banques de sons (côté PC uniquement)
 
@@ -184,17 +180,16 @@ Le dossier `editor/` fournit une interface graphique locale fonctionnant **même
 - **+ Nouvelle banque** crée une nouvelle banque dont les 8 slots (`P0`..`P7`) sont initialisés avec le son #1 (`Synth`) de **Factory Default** (si tu modifies des presets directement depuis **Factory Default**, **Créer banque & activer** clone tes modifications en cours dans une nouvelle banque).
 - **Renommer** et **Supprimer banque** (confirmation directe en 2 clics sans popup, retour automatique sur la banque compilée) gèrent tes banques personnalisées.
 - **Seule la banque sélectionnée et activée** (repérée par `★` dans le menu et la pastille verte **Compilée dans `src/presets.c`**) est écrite dans `src/presets.c` (`FACTORY_PRESETS`) et compilée sur l'ESP32 — aucune mémoire flash n'est gaspillée par les autres banques.
-- Chaque banque génère une signature unique (`PRESETS_BANK_HASH`) dans `src/presets.c` : lorsque tu flashes une nouvelle banque sur l'ESP32, `presets_init()` détecte le changement et remet automatiquement la NVS au propre pour la nouvelle banque.
 
 ### Fonctionnalités de l'éditeur
 
-- **Édition complète temps réel** : Oscillateurs 1 & 2 (forme d'onde, octave, detune, niveau), mixeur (bruit blanc, ring mod, portamento, volume), enveloppe ADSR avec courbe SVG en direct, filtre SVF multimode (curseur logarithmique de coupure, résonance, contour), modulation LFO (vibrato, chorus, trémolo) et nom du preset.
+- **Édition complète temps réel** : Oscillateurs 1 & 2 (forme d'onde, octave, detune, niveau), mixeur (bruit blanc, ring mod, portamento, volume), enveloppe ADSR avec courbe SVG en direct, filtre RC 1er ordre (Passe-bas / Passe-bande / Passe-haut, coupure logarithmique, contour), modulation LFO (vibrato, chorus, trémolo) et nom du preset.
 - **Réorganisation par glisser-déposer (drag & drop)** : fais glisser n'importe quel onglet (`P0`..`P7`) sur un autre emplacement pour réordonner tes presets dans la banque (le preset actif suit son nouvel emplacement).
 - **Copier / Coller un preset** : copie un preset (**Copier preset**), change de slot et/ou de banque (y compris depuis **Factory Default**), puis clique sur **Coller `"Nom"`** (mémorisé même après un rafraîchissement de la page).
 - **Synthétiseur Web Audio intégré (`editor/web_synth.js`)** : joue immédiatement sur les haut-parleurs du PC avec option **Audio PC : ON/OFF** et émulation **DAC 8-bit** fidèle au matériel ESP32.
 - **Clavier virtuel & clavier PC** : 17 touches jouables à la souris (glissando supporté) ou au clavier PC (rangées `A–;` pour les blanches, `W–P` pour les noires — position physique identique en AZERTY et QWERTY ; `-` / `=` pour changer d'octave ; bouton **Panic** et coupure auto si la fenêtre perd le focus).
 
-### Mode autonome dans le navigateur (haut-parleurs du PC + gestion des banques)
+### Utilisation
 
 1. Lance le serveur local depuis `ESP32_C/` :
    ```bash
@@ -205,15 +200,6 @@ Le dossier `editor/` fournit une interface graphique locale fonctionnant **même
 3. Ajuste tes sons au clavier, réordonne-les par glisser-déposer ou copie/colle des presets entre banques.
 4. Clique sur **Sauver & activer dans `presets.c`** : ta banque est sauvegardée dans `banks/banks.json` et devient la seule banque écrite dans `src/presets.c` pour la prochaine compilation (`pio run --target upload`).
 
-### Mode connecté à l'ESP32 (USB)
-
-1. Téléverse le firmware sur l'ESP32 (`pio run --target upload`) et ferme tout moniteur série ouvert.
-2. Ouvre `http://127.0.0.1:8080/` (via `python3 editor/server.py`) dans **Chrome** ou **Edge**.
-3. Clique sur **Connecter USB** et sélectionne le port série de l'ESP32 : l'éditeur coupe automatiquement l'audio PC (réactivable d'un clic) et te propose de pousser tes éditions hors-ligne vers l'ESP32 ou de charger les presets actuellement dans la carte.
-4. Ajuste n'importe quel paramètre en temps réel et sauvegarde :
-   - **Sauver preset (Flash)** / **Tout sauver (NVS)** : enregistre tes presets dans la mémoire flash interne **NVS** de l'ESP32 (espace `synth_cfg`, clés `p0`..`p7`). Ils sont rechargés automatiquement à chaque démarrage sans reflasher.
-   - **Sauver & activer dans `presets.c`** : sauvegarde la banque dans `banks/banks.json` et remplace le bloc `// BEGIN_FACTORY_PRESETS ... // END_FACTORY_PRESETS` dans `src/presets.c` (avec **Copier code C** en solution de secours).
-
 ### API HTTP locale (`editor/server.py`, port `8080`)
 
 - `GET /api/banks` : liste les banques de `banks/banks.json` et indique la banque compilée dans `src/presets.c`
@@ -221,17 +207,6 @@ Le dossier `editor/` fournit une interface graphique locale fonctionnant **même
 - `POST /api/banks/save` : sauvegarde une banque personnalisée et met à jour `src/presets.c`
 - `POST /api/banks/select` : écrit une banque existante (dont `factory_default`) dans `src/presets.c`
 - `POST /api/banks/rename` / `POST /api/banks/delete` : renomme ou supprime une banque personnalisée
-
-### Protocole série USB (`UART0`, 115200 bauds)
-
-Les commandes envoyées par l'éditeur sont terminées par `\n`. Les réponses du synthé sont préfixées par `@SYNTH:` suivi de JSON afin de cohabiter avec les journaux `ESP_LOGI` :
-
-- `PING` / `GET_ALL` / `GET <0..7>` : synchronisation initiale et lecture des presets
-- `SELECT <0..7>` / `OCTAVE <1..6>` : sélection de preset et d'octave
-- `SET <0..7> {<champs JSON>}` : mise à jour partielle ou complète en RAM (appliquée à chaud si actif)
-- `SAVE <0..7>` / `SAVE_ALL` : écriture persistante en flash NVS
-- `RESET <0..7>` / `RESET_ALL` : restauration des valeurs `FACTORY_PRESETS` et suppression NVS
-- `NOTE_ON <0..16>` / `NOTE_OFF <0..16>` / `PANIC` : déclenchement de notes de test
 
 ---
 

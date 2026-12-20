@@ -7,8 +7,8 @@ idf_component_register(
         "presets.c"
         "synth_engine.c"
         "audio_out.c"
-        "serial_ctrl.c"
         "ble_midi.c"
+        "serial_ctrl.c"
     INCLUDE_DIRS
         "."
         "../include"
